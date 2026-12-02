@@ -1,0 +1,20 @@
+[package]
+name = "better-bing-wallpaper"
+version = "1.0.0"
+description = "Downloads Bing's daily wallpaper, sets it, and lets you browse the pictures with location and photographer"
+edition = "2024"
+
+[dependencies]
+iced = { version = "0.14.0", default-features = false, features = ["wgpu", "tiny-skia", "image-without-codecs", "thread-pool"] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+serde_json = "1.0.154"
+tray-icon = "0.27.0"
+ureq = "3.5.2"
+windows-sys = { version = "0.101.0", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_System_Threading", "Win32_Security", "Win32_System_ProcessStatus", "Win32_System_Registry"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

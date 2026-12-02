@@ -1,0 +1,250 @@
+//! Windows glue: set wallpaper, single-instance guard, generated app icon.
+
+use std::{os::windows::ffi::OsStrExt, path::{Path, PathBuf}, process::Command};
+use windows_sys::Win32::{
+    Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, WAIT_OBJECT_0},
+    System::{
+        Registry::{HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW},
+        Threading::{
+            CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent, WaitForSingleObject,
+        },
+    },
+    UI::WindowsAndMessaging::{SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SystemParametersInfoW},
+};
+
+const DESKTOP_KEY: &str = r"Control Panel\Desktop";
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+
+fn reg_set(name: &str, value: &str) {
+    let (key, name, value) = (wide(DESKTOP_KEY), wide(name), wide(value));
+    unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            name.as_ptr(),
+            REG_SZ,
+            value.as_ptr().cast(),
+            (value.len() * 2) as u32,
+        );
+    }
+}
+
+/// Applies `path` as the desktop background using the "Fill" style.
+pub fn set_wallpaper(path: &Path) -> Result<(), String> {
+    reg_set("WallpaperStyle", "10");
+    reg_set("TileWallpaper", "0");
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_SETDESKWALLPAPER,
+            0,
+            wide.as_ptr() as *mut _,
+            SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+        )
+    };
+    if ok != 0 { Ok(()) } else { Err("Windows rejected the wallpaper change".into()) }
+}
+
+/// Asks Windows to page out this process' idle memory (used while parked in the tray).
+pub fn trim_memory() {
+    unsafe {
+        windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet(
+            windows_sys::Win32::System::Threading::GetCurrentProcess(),
+        );
+    }
+}
+
+/// True when another copy of the app already owns the tray icon.
+pub fn already_running() -> bool {
+    let name: Vec<u16> = "Local\\BingWallGuiSingleInstance".encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        if handle.is_null() {
+            return false;
+        }
+        // Keep our handle only when we are the first copy; otherwise release it so the name
+        // can be reclaimed once the other copy quits.
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            CloseHandle(handle);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// A small procedurally drawn icon (sun over two mountains on a rounded blue tile).
+pub fn icon_rgba(n: u32) -> Vec<u8> {
+    let mut px = vec![0u8; (n * n * 4) as usize];
+    let nf = n as f32;
+    for y in 0..n {
+        for x in 0..n {
+            let (fx, fy) = ((x as f32 + 0.5) / nf, (y as f32 + 0.5) / nf);
+
+            // Rounded-square mask (signed distance, anti-aliased).
+            let r = 0.22;
+            let (qx, qy) = ((fx - 0.5).abs() - (0.5 - r), (fy - 0.5).abs() - (0.5 - r));
+            let d = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r;
+            let alpha = (0.5 - d * nf).clamp(0.0, 1.0);
+            if alpha <= 0.0 {
+                continue;
+            }
+
+            // Sky gradient.
+            let t = fy;
+            let mut c = [0.16 + 0.10 * t, 0.40 + 0.12 * t, 0.78 - 0.10 * t];
+
+            // Sun.
+            let (sx, sy) = (fx - 0.70, fy - 0.30);
+            if (sx * sx + sy * sy).sqrt() < 0.11 {
+                c = [1.0, 0.82, 0.30];
+            }
+            // Far ridge, then near peak.
+            if fy >= 0.55 + (fx - 0.72).abs() {
+                c = [0.72, 0.84, 0.97];
+            }
+            if fy >= 0.38 + (fx - 0.36).abs() * 1.05 {
+                c = [0.98, 0.99, 1.0];
+            }
+
+            let i = ((y * n + x) * 4) as usize;
+            px[i] = (c[0] * 255.0) as u8;
+            px[i + 1] = (c[1] * 255.0) as u8;
+            px[i + 2] = (c[2] * 255.0) as u8;
+            px[i + 3] = (alpha * 255.0) as u8;
+        }
+    }
+    px
+}
+
+/// The wallpaper path Windows has on record (HKCU\Control Panel\Desktop\WallPaper), read
+/// in-process instead of spawning `reg.exe`.
+pub fn current_wallpaper() -> Option<PathBuf> {
+    let (key, name) = (wide(DESKTOP_KEY), wide("WallPaper"));
+    let mut buf = vec![0u16; 1024];
+    let mut size = (buf.len() * 2) as u32;
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let chars = (size as usize / 2).saturating_sub(1).min(buf.len());
+    let s = String::from_utf16_lossy(&buf[..chars]);
+    (!s.is_empty()).then(|| PathBuf::from(s))
+}
+
+/// Starts a fresh copy of this program that waits for this one to exit. Returns whether the new
+/// copy was actually started.
+pub fn restart_self() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| Command::new(exe).arg("--restarted").spawn().ok())
+        .is_some()
+}
+
+/// Like [`already_running`], but waits a few seconds for the previous copy to quit (used when
+/// we were started by a restart).
+pub fn already_running_after_wait(wait: bool) -> bool {
+    let tries = if wait { 60 } else { 1 };
+    for i in 0..tries {
+        if !already_running() {
+            return false;
+        }
+        if i + 1 < tries {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    true
+}
+
+// ---- Second launch -> show the running copy ------------------------------------------------------
+
+const SHOW_EVENT: &str = "Local\\BingWallGuiShow";
+static SHOW_HANDLE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+/// Creates the event a second launch uses to ask this copy to show its window.
+pub fn create_show_event() {
+    SHOW_HANDLE.get_or_init(|| {
+        let name = wide(SHOW_EVENT);
+        // Auto-reset, initially unsignalled.
+        unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) as usize }
+    });
+}
+
+/// Blocks until another launch asks us to show the window. Returns false if there is no event.
+pub fn wait_for_show_request() -> bool {
+    let Some(&handle) = SHOW_HANDLE.get() else { return false };
+    if handle == 0 {
+        return false;
+    }
+    unsafe { WaitForSingleObject(handle as *mut _, INFINITE) == WAIT_OBJECT_0 }
+}
+
+/// Called by a second launch: tells the running copy to show its window.
+pub fn ask_running_copy_to_show() {
+    let name = wide(SHOW_EVENT);
+    unsafe {
+        let handle = OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr());
+        if !handle.is_null() {
+            SetEvent(handle);
+            CloseHandle(handle);
+        }
+    }
+}
+
+// ---- "Start with Windows" ------------------------------------------------------------------------
+
+const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const RUN_VALUE: &str = "BingWallpapers";
+
+/// True when the startup entry exists (whatever program it points at).
+pub fn autostart_enabled() -> bool {
+    let (key, name) = (wide(RUN_KEY), wide(RUN_VALUE));
+    let mut size = 0u32;
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut size,
+        )
+    };
+    rc == 0
+}
+
+/// Adds or removes the startup entry. It points at this exe and starts hidden in the tray.
+pub fn set_autostart(on: bool) -> bool {
+    let (key, name) = (wide(RUN_KEY), wide(RUN_VALUE));
+    unsafe {
+        if on {
+            let Ok(exe) = std::env::current_exe() else { return false };
+            let value = wide(&format!("\"{}\" --background", exe.display()));
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                name.as_ptr(),
+                REG_SZ,
+                value.as_ptr().cast(),
+                (value.len() * 2) as u32,
+            ) == 0
+        } else {
+            let rc = RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr());
+            rc == 0 || rc == ERROR_FILE_NOT_FOUND
+        }
+    }
+}
