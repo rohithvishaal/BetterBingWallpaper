@@ -1,0 +1,182 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.6",
+  "serialNumber": "urn:uuid:07441424-e2f4-45bb-9560-2bea8c1aeb90",
+  "version": 1,
+  "metadata": {
+    "timestamp": "2026-12-03T06:12:38Z",
+    "tools": {
+      "components": [
+        {
+          "type": "application",
+          "name": "make_vex.py",
+          "description": "OSV.dev querybatch over every crates.io component in the SBOM, assessed by hand."
+        }
+      ]
+    },
+    "component": {
+      "type": "application",
+      "bom-ref": "pkg:github/rohithvishaal/BetterBingWallpaper@v1.1.0",
+      "name": "better-bing-wallpaper",
+      "version": "1.1.0",
+      "purl": "pkg:github/rohithvishaal/BetterBingWallpaper@v1.1.0"
+    },
+    "properties": [
+      {
+        "name": "sbom",
+        "value": "urn:uuid:cb205f4a-2c78-53c4-ae42-fe1074507f26 (better-bing-wallpaper-1.1.0.cdx.json)"
+      },
+      {
+        "name": "scan:source",
+        "value": "OSV.dev API (crates.io ecosystem: RustSec and GitHub advisories), queried 2026-12-03"
+      },
+      {
+        "name": "scan:coverage",
+        "value": "214 crates.io components, linked and compile-time-only, all queried; 2 advisories found; every one is assessed here."
+      },
+      {
+        "name": "scan:not-covered",
+        "value": "Rust std 1.100.1 and the MinGW-w64 / libgcc runtime were not queried (OSV has no ecosystem for them). Yanked crates were not checked (cargo-audit not installed)."
+      }
+    ]
+  },
+  "vulnerabilities": [
+    {
+      "bom-ref": "RUSTSEC-2026-0253",
+      "id": "RUSTSEC-2026-0253",
+      "source": {
+        "name": "RustSec",
+        "url": "https://rustsec.org/advisories/RUSTSEC-2026-0253.html"
+      },
+      "references": [
+        {
+          "id": "RUSTSEC-2026-0253",
+          "source": {
+            "name": "OSV",
+            "url": "https://osv.dev/vulnerability/RUSTSEC-2026-0253"
+          }
+        }
+      ],
+      "ratings": [
+        {
+          "source": {
+            "name": "RustSec",
+            "url": "https://rustsec.org/"
+          },
+          "severity": "unknown",
+          "method": "other",
+          "justification": "No CVSS score. RustSec classifies it as informational: unsound (memory-safety bug reachable from safe code under specific conditions)."
+        }
+      ],
+      "description": "Potential use-after-free due to lack of panic safety in `LruCache::pop()` (crate: lru@0.16.4)",
+      "recommendation": "No action needed for v1.1.0. Pick up lru 0.18.2 or later when iced / cryoglyph move to it; lru 0.16.4 is pinned by cryoglyph 0.1.0 through iced_wgpu 0.14.",
+      "advisories": [
+        {
+          "url": "https://crates.io/crates/lru"
+        },
+        {
+          "url": "https://rustsec.org/advisories/RUSTSEC-2026-0253.html"
+        },
+        {
+          "url": "https://github.com/jeromefroe/lru-rs/pull/238"
+        }
+      ],
+      "published": "2026-05-12T12:00:00Z",
+      "updated": "2026-08-11T11:15:06.101553049Z",
+      "analysis": {
+        "state": "not_affected",
+        "detail": "Affected crate: lru 0.16.4 (fixed in 0.18.2), used only by cryoglyph 0.1.0, the text renderer of iced_wgpu 0.14 (the GPU renderer; the default renderer is tiny-skia). The bug needs all of: (1) a key type whose Drop panics, (2) an unwinding panic, (3) the panic caught with catch_unwind so the cache is used again. None can happen here: (a) the release build sets panic = \"abort\" in Cargo.toml, so any panic ends the process and nothing can touch the cache afterwards; catch_unwind cannot catch anything under abort. (b) cryoglyph's only LruCache is LruCache<cosmic_text::CacheKey, GlyphDetails>; CacheKey derives Copy, and Rust does not allow Drop on Copy types, so the key drop cannot panic. Either (a) or (b) alone rules out the trigger. Supporting point: (c) cryoglyph does not call LruCache::pop() (the function named in the advisory); it calls get, get_or_insert, peek_lru and pop_lru on a cache created with unbounded_with_hasher. pop_lru in lru 0.16.4 unlinks the node (remove_last calls detach) before the key is returned, so the key drop happens after the list is consistent. Checked against the crate sources in the cargo registry for the locked versions.",
+        "firstIssued": "2026-12-03T06:12:38Z",
+        "lastUpdated": "2026-12-03T06:12:38Z",
+        "justification": "protected_by_compiler"
+      },
+      "affects": [
+        {
+          "ref": "urn:cdx:cb205f4a-2c78-53c4-ae42-fe1074507f26/1#pkg:github/rohithvishaal/BetterBingWallpaper@v1.1.0",
+          "versions": [
+            {
+              "version": "1.1.0",
+              "status": "unaffected"
+            }
+          ]
+        }
+      ],
+      "properties": [
+        {
+          "name": "affected-component",
+          "value": "urn:cdx:cb205f4a-2c78-53c4-ae42-fe1074507f26/1#pkg:cargo/lru@0.16.4"
+        }
+      ],
+      "cwes": [
+        416,
+        415
+      ]
+    },
+    {
+      "bom-ref": "RUSTSEC-2026-0192",
+      "id": "RUSTSEC-2026-0192",
+      "source": {
+        "name": "RustSec",
+        "url": "https://rustsec.org/advisories/RUSTSEC-2026-0192.html"
+      },
+      "references": [
+        {
+          "id": "RUSTSEC-2026-0192",
+          "source": {
+            "name": "OSV",
+            "url": "https://osv.dev/vulnerability/RUSTSEC-2026-0192"
+          }
+        }
+      ],
+      "ratings": [
+        {
+          "source": {
+            "name": "RustSec",
+            "url": "https://rustsec.org/"
+          },
+          "severity": "info",
+          "method": "other",
+          "justification": "Maintenance notice (RustSec informational: unmaintained). No vulnerability is reported."
+        }
+      ],
+      "description": "`ttf-parser` is unmaintained (crate: ttf-parser@0.25.1)",
+      "recommendation": "No fix is available or needed for a specific flaw. Replace when iced / cosmic-text move to a maintained font parser (the advisory suggests skrifa); not something this app can change on its own.",
+      "advisories": [
+        {
+          "url": "https://crates.io/crates/ttf-parser"
+        },
+        {
+          "url": "https://rustsec.org/advisories/RUSTSEC-2026-0192.html"
+        },
+        {
+          "url": "https://github.com/harfbuzz/ttf-parser/issues/217"
+        }
+      ],
+      "published": "2026-06-28T12:00:00Z",
+      "updated": "2026-06-29T21:15:04.384453633Z",
+      "analysis": {
+        "state": "in_triage",
+        "detail": "Not a vulnerability: the author declared ttf-parser 0.25.1 unmaintained. It is linked through fontdb 0.23 <- cosmic-text 0.15 <- iced 0.14 and parses the fonts in the Windows system font folders (cosmic-text calls fontdb load_system_fonts); the app loads no fonts from the network or from user files. Abusing a future parser bug would need a malicious font installed in the system font folder, which already requires write access to the machine. Left in_triage as an open maintenance item rather than marked not_affected, because no VEX justification honestly applies to an unmaintained notice.",
+        "firstIssued": "2026-12-03T06:12:38Z",
+        "lastUpdated": "2026-12-03T06:12:38Z"
+      },
+      "affects": [
+        {
+          "ref": "urn:cdx:cb205f4a-2c78-53c4-ae42-fe1074507f26/1#pkg:github/rohithvishaal/BetterBingWallpaper@v1.1.0",
+          "versions": [
+            {
+              "version": "1.1.0",
+              "status": "unknown"
+            }
+          ]
+        }
+      ],
+      "properties": [
+        {
+          "name": "affected-component",
+          "value": "urn:cdx:cb205f4a-2c78-53c4-ae42-fe1074507f26/1#pkg:cargo/ttf-parser@0.25.1"
+        }
+      ]
+    }
+  ]
+}
