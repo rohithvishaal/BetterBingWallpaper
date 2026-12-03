@@ -31,6 +31,8 @@ Notes for the next agent working on this repo. Last updated 2026-12-03, at v1.1.
 
 ## Code map
 
+A longer walk-through with diagrams, written for a junior Rust engineer, is the public [codebase guide](https://claude.ai/artifact/9fMvcxNedHFzYuj4t4ysXB) (line numbers as of v1.1.0).
+
 `src/main.rs` (~2,300 lines) holds the iced app: state, messages, update and view.
 - **Startup:**
   - `main()`: the single-instance check, `--background` and `--restarted` flags, and the renderer choice (`gpu` setting).

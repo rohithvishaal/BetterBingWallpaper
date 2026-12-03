@@ -114,6 +114,8 @@ The exe is written to `target\release\better-bing-wallpaper.exe` and is about 10
 
 The app is built with [iced](https://github.com/iced-rs/iced) 0.14, with `tray-icon` for the tray and `ureq` for downloads.
 
+New to the code? The [codebase guide](https://claude.ai/artifact/9fMvcxNedHFzYuj4t4ysXB) explains how the four source files link together, with diagrams and line numbers for v1.1.0.
+
 ## Not tested
 
 - Windows 10, and any display setup other than the one above.
