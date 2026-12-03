@@ -154,10 +154,11 @@ pub fn restart_self() -> bool {
         .is_some()
 }
 
-/// Like [`already_running`], but waits a few seconds for the previous copy to quit (used when
-/// we were started by a restart).
+/// Like [`already_running`], but waits up to 30 seconds for the previous copy to quit (used when
+/// we were started by a restart). A copy that is closing normally takes well under a second, but
+/// a busy or slow PC can hold it up, and giving up too early would leave no copy running at all.
 pub fn already_running_after_wait(wait: bool) -> bool {
-    let tries = if wait { 60 } else { 1 };
+    let tries = if wait { 300 } else { 1 };
     for i in 0..tries {
         if !already_running() {
             return false;
@@ -246,5 +247,34 @@ pub fn set_autostart(on: bool) -> bool {
             let rc = RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr());
             rc == 0 || rc == ERROR_FILE_NOT_FOUND
         }
+    }
+}
+
+/// Starts `exe` as the next copy of the app after an update; it waits for this copy to exit.
+pub fn start_new_copy(exe: &Path, background: bool) -> bool {
+    let mut cmd = Command::new(exe);
+    cmd.arg("--restarted");
+    if background {
+        cmd.arg("--background");
+    }
+    cmd.spawn().is_ok()
+}
+
+/// The user's Pictures folder as Windows knows it (it follows OneDrive or other redirection).
+pub fn pictures_folder() -> Option<PathBuf> {
+    use windows_sys::Win32::{System::Com::CoTaskMemFree, UI::Shell::{FOLDERID_Pictures, SHGetKnownFolderPath}};
+    unsafe {
+        let mut raw: *mut u16 = std::ptr::null_mut();
+        let hr = SHGetKnownFolderPath(&FOLDERID_Pictures, 0, std::ptr::null_mut(), &mut raw);
+        if hr != 0 || raw.is_null() {
+            if !raw.is_null() {
+                CoTaskMemFree(raw.cast());
+            }
+            return None;
+        }
+        let len = (0..).take_while(|&i| *raw.add(i) != 0).count();
+        let path = String::from_utf16_lossy(std::slice::from_raw_parts(raw, len));
+        CoTaskMemFree(raw.cast());
+        (!path.is_empty()).then(|| PathBuf::from(path))
     }
 }

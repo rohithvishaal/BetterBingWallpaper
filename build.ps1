@@ -10,3 +10,5 @@ $env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=~"
 Set-Location $PSScriptRoot
 cargo build --release
 if ($LASTEXITCODE -eq 0) { Write-Host "Built: $PSScriptRoot\target\release\better-bing-wallpaper.exe" }
+# Releasing: attach the exe to the GitHub release under exactly this name, better-bing-wallpaper.exe.
+# The app's updater only takes an asset with that name (and GitHub's SHA-256 digest for it).

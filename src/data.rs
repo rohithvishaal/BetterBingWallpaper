@@ -34,21 +34,6 @@ pub enum Kind {
     Preview,
 }
 
-pub fn wall_dir() -> PathBuf {
-    // Developer override, handy for testing against a large synthetic library.
-    if let Some(dir) = std::env::var_os("BING_WALL_DIR") {
-        return PathBuf::from(dir);
-    }
-    let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default();
-    home.join("Pictures").join("wallpapers")
-}
-
-fn cache_dir() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("bing-wall").join("cache")
-}
 
 /// Splits Bing's copyright string, e.g.
 /// `Emperor penguins, Antarctica (© Stefan Christmann/Nature Picture Library)`
@@ -89,9 +74,7 @@ pub fn scan() -> Vec<Entry> {
                 continue;
             };
             // Strictly YYYY-MM-DD, so the date parts can be sliced safely everywhere.
-            let b = date.as_bytes();
-            let shaped = b.len() == 10 && b.iter().enumerate().all(|(i, c)| if i == 4 || i == 7 { *c == b'-' } else { c.is_ascii_digit() });
-            if !shaped {
+            if !is_date(date) {
                 continue;
             }
             let meta = read_meta(&path.with_extension("json"));
@@ -119,6 +102,9 @@ pub struct SyncReport {
     pub failed: usize,
     /// Set when today's (the newest) image was downloaded just now: the app then applies it.
     pub apply: Option<String>,
+    /// Set when the picture folder cannot be created or written (a missing drive, a read-only
+    /// folder, a full disk), so the app can say so instead of blaming the connection.
+    pub folder: Option<String>,
 }
 
 type Json = serde_json::Value;
@@ -201,6 +187,17 @@ fn download(url: &str, target: &Path, on_bytes: &dyn Fn(u64, Option<u64>)) -> Re
         }
         drop(file);
         on_bytes(got, length);
+        // A connection that closes early can look like a normal end of the body. Never keep a
+        // short or empty picture: it would stay on disk and the day would never be fetched again.
+        // (Without a Content-Length, e.g. a chunked reply, there is nothing to compare against.)
+        if got == 0 {
+            return Err("the download was empty".into());
+        }
+        if let Some(len) = length
+            && got != len
+        {
+            return Err(format!("the download stopped early ({got} of {len} bytes)"));
+        }
         if target.exists() {
             // Someone else produced it while we were downloading; keep theirs.
             return Ok(());
@@ -222,11 +219,13 @@ fn download(url: &str, target: &Path, on_bytes: &dyn Fn(u64, Option<u64>)) -> Re
 ///
 /// `report` is called as the work advances, so the window can show a progress bar.
 pub fn sync(report_progress: &dyn Fn(Progress)) -> Result<SyncReport, String> {
-    let test_folder = std::env::var_os("BING_WALL_DIR").is_some();
     let agent = agent();
     let dir = wall_dir();
     // A fresh install has no picture folder yet.
-    fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    if let Err(e) = fs::create_dir_all(&dir) {
+        return Ok(SyncReport { folder: Some(format!("cannot create {}: {e}", dir.display())), ..Default::default() });
+    }
+    clean_stale_parts(&dir);
     let mut items = feed(&agent, 0)?;
 
     let complete = |items: &[Json]| {
@@ -238,6 +237,11 @@ pub fn sync(report_progress: &dyn Fn(Progress)) -> Result<SyncReport, String> {
     };
     if complete(&items) {
         return Ok(SyncReport::default());
+    }
+    // Something needs writing: make sure the folder takes it before fetching anything, so a
+    // read-only folder or a full disk is reported as such and no pictures are downloaded in vain.
+    if let Err(e) = check_picture_dir(&dir) {
+        return Ok(SyncReport { folder: Some(e), ..Default::default() });
     }
 
     // `idx` is capped at 7 by Bing, so these two calls cover the whole 15-day window.
@@ -323,8 +327,10 @@ pub fn sync(report_progress: &dyn Fn(Progress)) -> Result<SyncReport, String> {
             report_progress(Progress { done: progress.done, total, received: 0, length: None });
         }
     }
-    if test_folder {
-        report.apply = None; // a test folder must never change the real wallpaper
+    // A failed download is usually the network, but it can be the folder (gone read-only, disk
+    // full, drive unplugged mid-way). One probe write tells them apart.
+    if report.failed > 0 {
+        report.folder = check_picture_dir(&dir).err();
     }
     Ok(report)
 }
@@ -366,17 +372,44 @@ pub fn cached(path: &Path, kind: Kind) -> Option<PathBuf> {
 }
 
 /// Decoded thumbnail pixels (width, height, RGBA), ready to hand to the GUI so nothing has to be
-/// decoded while the grid scrolls.
+/// decoded while the grid scrolls. `None` means the picture itself cannot be read.
 pub fn thumb_pixels(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
-    let file = cached(path, Kind::Thumb)?;
-    let Some(img) = image::open(&file).ok() else {
+    if let Some(file) = cached(path, Kind::Thumb) {
+        if let Ok(img) = image::open(&file) {
+            let img = img.to_rgba8();
+            let (w, h) = img.dimensions();
+            return Some((w, h, img.into_raw()));
+        }
         // A damaged cache file would otherwise be returned forever; drop it so it is rebuilt.
         let _ = fs::remove_file(&file);
-        return None;
-    };
-    let img = img.to_rgba8();
-    let (w, h) = img.dimensions();
-    Some((w, h, img.into_raw()))
+    }
+    // The cache could not be used (folder missing or read-only, disk full, damaged file): make
+    // the thumbnail in memory instead, so a cache problem never looks like a broken picture.
+    let mut rgba = image::open(path).ok()?.thumbnail(256, 144).to_rgba8();
+    round_corners(&mut rgba, 13.0);
+    let (w, h) = rgba.dimensions();
+    Some((w, h, rgba.into_raw()))
+}
+
+/// Checks that the app can create `dir` and write a file in it, before switching a folder setting
+/// there. The probe is removed straight away; its name is one that folder's own clean-up
+/// recognises, so a probe that cannot be deleted is tidied up later.
+fn check_writable(dir: &Path, probe_name: &str) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let probe = dir.join(probe_name);
+    fs::write(&probe, b"probe").map_err(|e| format!("cannot write in {}: {e}", dir.display()))?;
+    let _ = fs::remove_file(&probe);
+    Ok(())
+}
+
+/// Can the cache live in `dir`?
+pub fn check_cache_dir(dir: &Path) -> Result<(), String> {
+    check_writable(dir, &format!("bing_2000-01-01_0_p.{}.tmp", std::process::id()))
+}
+
+/// Can pictures be saved in `dir`?
+pub fn check_picture_dir(dir: &Path) -> Result<(), String> {
+    check_writable(dir, &format!("bing_2000-01-01.jpg.{}.part", std::process::id()))
 }
 
 /// Keeps the cache from growing without bound: previews are about 200 KB each and are only
@@ -387,11 +420,19 @@ pub fn prune_cache() {
     let mut previews = Vec::new();
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
+        // The cache folder can be one the user chose: never touch a file the app did not make.
+        if !is_cache_file(&name) {
+            continue;
+        }
         let path = e.path();
+        let modified = e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
         if name.ends_with(".tmp") {
-            let _ = fs::remove_file(path);
+            // Only leftovers from a crash: a temp file a worker is writing right now is recent.
+            let stale = modified.elapsed().is_ok_and(|age| age.as_secs() > 10 * 60);
+            if stale {
+                let _ = fs::remove_file(path);
+            }
         } else if name.ends_with("_p.jpg") {
-            let modified = e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
             previews.push((modified, path));
         }
     }
@@ -414,13 +455,22 @@ static VIEW: AtomicUsize = AtomicUsize::new(0);
 /// True when the grid is moving towards older pictures (down the list).
 static DOWN: AtomicBool = AtomicBool::new(true);
 
-type Pixels = Option<(u32, u32, Vec<u8>)>;
+/// What became of a thumbnail request.
+#[derive(Debug)]
+pub enum ThumbOutcome {
+    /// Decoded RGBA pixels: (width, height, pixels).
+    Ready(u32, u32, Vec<u8>),
+    /// Not attempted: the user scrolled far away, or the list changed. Asking again later is fine.
+    Dropped,
+    /// The picture could not be read or decoded. Asking again would fail the same way.
+    Failed,
+}
 
 struct Job {
     path: PathBuf,
     row: usize,
     pinned: bool,
-    reply: iced::futures::channel::oneshot::Sender<Pixels>,
+    reply: iced::futures::channel::oneshot::Sender<ThumbOutcome>,
 }
 
 static QUEUE: (Mutex<Vec<Job>>, Condvar) = (Mutex::new(Vec::new()), Condvar::new());
@@ -437,7 +487,7 @@ pub fn set_view(first: usize, count: usize, down: bool) {
 pub fn clear_queue() {
     let jobs: Vec<Job> = std::mem::take(&mut *QUEUE.0.lock().unwrap_or_else(|e| e.into_inner()));
     for job in jobs {
-        let _ = job.reply.send(None);
+        let _ = job.reply.send(ThumbOutcome::Dropped);
     }
 }
 
@@ -472,7 +522,7 @@ fn worker() {
                 while i < queue.len() {
                     if score(queue[i].row, queue[i].pinned).is_none() {
                         let stale = queue.swap_remove(i);
-                        let _ = stale.reply.send(None);
+                        let _ = stale.reply.send(ThumbOutcome::Dropped);
                     } else {
                         i += 1;
                     }
@@ -488,13 +538,18 @@ fn worker() {
                 }
             }
         };
-        let _ = job.reply.send(thumb_pixels(&job.path));
+        let outcome = match thumb_pixels(&job.path) {
+            Some((w, h, px)) => ThumbOutcome::Ready(w, h, px),
+            None => ThumbOutcome::Failed,
+        };
+        let _ = job.reply.send(outcome);
     }
 }
 
-/// Queues a thumbnail for the picture shown at `row` of the grid; resolves to its decoded RGBA
-/// pixels, or `None` if it was dropped because the user scrolled away (or could not be read).
-pub fn request_thumb(path: PathBuf, row: usize, pinned: bool) -> impl std::future::Future<Output = Pixels> {
+/// Queues a thumbnail for the picture shown at `row` of the grid. Resolves to its decoded pixels,
+/// to `Dropped` if the job was not run (scrolled away, list changed), or to `Failed` if the
+/// picture could not be read.
+pub fn request_thumb(path: PathBuf, row: usize, pinned: bool) -> impl std::future::Future<Output = ThumbOutcome> {
     WORKERS.get_or_init(|| {
         for _ in 0..2 {
             std::thread::spawn(worker);
@@ -503,7 +558,7 @@ pub fn request_thumb(path: PathBuf, row: usize, pinned: bool) -> impl std::futur
     let (reply, rx) = iced::futures::channel::oneshot::channel();
     QUEUE.0.lock().unwrap_or_else(|e| e.into_inner()).push(Job { path, row, pinned, reply });
     QUEUE.1.notify_one();
-    async move { rx.await.ok().flatten() }
+    async move { rx.await.unwrap_or(ThumbOutcome::Dropped) }
 }
 
 /// Makes the four corners transparent with an anti-aliased circular edge of the given radius.
@@ -541,66 +596,341 @@ pub fn pretty_date(d: &str, year: bool) -> String {
     if year { format!("{day} {month} {y}") } else { format!("{day} {month}") }
 }
 
+// ---- Folders --------------------------------------------------------------------------------
+
+/// `%LOCALAPPDATA%\bing-wall`: settings, and the cache unless another folder was chosen.
+fn app_data_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("bing-wall")
+}
+
+/// Where pictures go when no folder has been chosen: `wallpapers` inside your Pictures folder
+/// (following OneDrive or other redirection). Existing installs that already have pictures in
+/// `%USERPROFILE%\Pictures\wallpapers` keep using it.
+pub fn default_wall_dir() -> PathBuf {
+    let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default();
+    let legacy = home.join("Pictures").join("wallpapers");
+    if legacy.is_dir() {
+        return legacy;
+    }
+    crate::sys::pictures_folder().unwrap_or_else(|| home.join("Pictures")).join("wallpapers")
+}
+
+/// The picture folder: the one chosen in Settings, or the default.
+pub fn wall_dir() -> PathBuf {
+    setting_str("pictures_dir").map(PathBuf::from).unwrap_or_else(default_wall_dir)
+}
+
+pub fn set_wall_dir(dir: &Path) {
+    set_setting_str("pictures_dir", Some(&dir.to_string_lossy()));
+}
+
+pub fn default_cache_dir() -> PathBuf {
+    app_data_dir().join("cache")
+}
+
+/// The thumbnail and preview cache: the folder chosen in Settings, or the default.
+pub fn cache_dir() -> PathBuf {
+    setting_str("cache_dir").map(PathBuf::from).unwrap_or_else(default_cache_dir)
+}
+
+pub fn set_cache_dir(dir: &Path) {
+    set_setting_str("cache_dir", Some(&dir.to_string_lossy()));
+}
+
+/// True for `YYYY-MM-DD`.
+fn is_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 10 && b.iter().enumerate().all(|(i, c)| if i == 4 || i == 7 { *c == b'-' } else { c.is_ascii_digit() })
+}
+
+/// True only for a file this app put in the cache. The name must be exactly
+/// `bing_<YYYY-MM-DD>_<size>_<tag>.<ext>` with tag/ext `t2.png` or `p.jpg` (or the older `t.png`
+/// and `t.jpg`), or the temp form `bing_<YYYY-MM-DD>_<size>_<tag>.<n>.tmp` used while one is
+/// being written. Clearing and trimming the cache only ever delete these, so a cache folder that
+/// also holds the user's own files is safe.
+fn is_cache_file(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("bing_") else { return false };
+    let (Some(date), Some(rest)) = (rest.get(..10), rest.get(10..)) else { return false };
+    let Some(rest) = rest.strip_prefix('_') else { return false };
+    if !is_date(date) {
+        return false;
+    }
+    // The first versions of the app left the size out of the name.
+    if matches!(rest, "t.jpg" | "p.jpg" | "t.png") {
+        return true;
+    }
+    let Some((size, tail)) = rest.split_once('_') else { return false };
+    if size.is_empty() || !size.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    if matches!(tail, "t2.png" | "p.jpg" | "t.png" | "t.jpg") {
+        return true;
+    }
+    // Temp file while writing: <tag>.<sequence>.tmp
+    let Some(core) = tail.strip_suffix(".tmp") else { return false };
+    let Some((tag, seq)) = core.split_once('.') else { return false };
+    matches!(tag, "t2" | "p") && !seq.is_empty() && seq.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn cache_files(dir: &Path) -> Vec<(PathBuf, u64)> {
+    let Ok(rd) = fs::read_dir(dir) else { return Vec::new() };
+    rd.flatten()
+        .filter(|e| is_cache_file(&e.file_name().to_string_lossy()))
+        .map(|e| (e.path(), e.metadata().map(|m| m.len()).unwrap_or(0)))
+        .collect()
+}
+
+/// Bytes used by the app's files in a cache folder.
+pub fn cache_size(dir: &Path) -> u64 {
+    cache_files(dir).iter().map(|(_, n)| n).sum()
+}
+
+/// Deletes the app's files from a cache folder; returns the bytes freed.
+pub fn clear_cache(dir: &Path) -> u64 {
+    cache_files(dir).into_iter().filter(|(p, _)| fs::remove_file(p).is_ok()).map(|(_, n)| n).sum()
+}
+
+/// True for a picture this app saves (`bing_YYYY-MM-DD.jpg`) or its details file.
+fn is_picture_file(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("bing_") else { return false };
+    let Some(date) = rest.strip_suffix(".jpg").or_else(|| rest.strip_suffix(".json")) else { return false };
+    is_date(date)
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MoveReport {
+    pub moved: usize,
+    /// Already present in the new folder, so left where they were.
+    pub skipped: usize,
+    /// Copied to the new folder, but the original could not be deleted (another program had it
+    /// open). Both copies exist.
+    pub copied: usize,
+    /// Could not be copied; the picture and its details file are still in the old folder.
+    pub failed: usize,
+    /// Pictures that reached the new folder but whose details file could not follow them.
+    pub details_left: usize,
+}
+
+enum FileMove {
+    Moved,
+    /// The copy is in place but the original could not be deleted.
+    Copied,
+    Failed,
+}
+
+/// Moves one file to `dest` (which must not exist). Within one drive this is a rename. Across
+/// drives the file is copied to `<name>.part` next to `dest`, renamed into place once complete,
+/// and only then is the original deleted, so a half-written copy never sits under the real name.
+fn move_file(src: &Path, dest: &Path) -> FileMove {
+    if fs::rename(src, dest).is_ok() {
+        return FileMove::Moved;
+    }
+    let name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let part = dest.with_file_name(format!("{name}.part"));
+    if fs::copy(src, &part).is_err() || fs::rename(&part, dest).is_err() {
+        let _ = fs::remove_file(&part);
+        return FileMove::Failed;
+    }
+    if fs::remove_file(src).is_ok() { FileMove::Moved } else { FileMove::Copied }
+}
+
+/// True for a temp file the app writes into the picture folder: `bing_<date>.jpg.part` and
+/// `bing_<date>.json.part` while moving, `bing_<date>.jpg.<pid>.part` while downloading.
+fn is_part_file(name: &str) -> bool {
+    let Some(core) = name.strip_suffix(".part") else { return false };
+    let core = match core.rsplit_once('.') {
+        Some((head, pid)) if head.ends_with(".jpg") && !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) => head,
+        _ => core,
+    };
+    is_picture_file(core)
+}
+
+/// Deletes the app's own temp files that a crash or a forced exit left in a picture folder.
+/// Only files older than 10 minutes are touched, so a copy or download in progress is safe.
+pub fn clean_stale_parts(dir: &Path) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        if !is_part_file(&e.file_name().to_string_lossy()) {
+            continue;
+        }
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age.as_secs() > 10 * 60);
+        if old {
+            let _ = fs::remove_file(e.path());
+        }
+    }
+}
+
+/// Moves the pictures and their details files from `from` to `to`, calling `progress(done,
+/// total)` as it goes. A file that already exists in `to` is never overwritten. A picture's
+/// details file follows it only once the picture is in the new folder, so the two never get
+/// separated. Errors only for problems with the folders themselves; per-picture problems are
+/// counted in the report.
+pub fn move_pictures(from: &Path, to: &Path, progress: &dyn Fn(usize, usize)) -> Result<MoveReport, String> {
+    fs::create_dir_all(to).map_err(|e| format!("cannot create {}: {e}", to.display()))?;
+    clean_stale_parts(to);
+    let pictures: Vec<PathBuf> = fs::read_dir(from)
+        .map_err(|e| format!("cannot read {}: {e}", from.display()))?
+        .flatten()
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.ends_with(".jpg") && is_picture_file(&n)
+        })
+        .map(|e| e.path())
+        .collect();
+    let total = pictures.len();
+    let mut report = MoveReport::default();
+    for (i, jpg) in pictures.iter().enumerate() {
+        let Some(name) = jpg.file_name() else { continue };
+        let dest = to.join(name);
+        let in_new_folder = if dest.exists() {
+            report.skipped += 1;
+            true
+        } else {
+            match move_file(jpg, &dest) {
+                FileMove::Moved => {
+                    report.moved += 1;
+                    true
+                }
+                FileMove::Copied => {
+                    report.copied += 1;
+                    true
+                }
+                FileMove::Failed => {
+                    report.failed += 1;
+                    false
+                }
+            }
+        };
+        // The details file goes wherever its picture is.
+        let (json, json_dest) = (jpg.with_extension("json"), dest.with_extension("json"));
+        if in_new_folder && json.exists() && !json_dest.exists() {
+            let follows = match move_file(&json, &json_dest) {
+                FileMove::Moved | FileMove::Copied => true,
+                // Last resort: a plain copy, leaving the original where it is.
+                FileMove::Failed => fs::copy(&json, &json_dest).is_ok(),
+            };
+            if !follows {
+                report.details_left += 1;
+            }
+        }
+        if (i + 1) % 8 == 0 || i + 1 == total {
+            progress(i + 1, total);
+        }
+    }
+    Ok(report)
+}
+
+/// Number of pictures (`bing_YYYY-MM-DD.jpg`) in a folder.
+pub fn count_pictures(dir: &Path) -> usize {
+    fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| {
+                    let n = e.file_name().to_string_lossy().into_owned();
+                    n.ends_with(".jpg") && is_picture_file(&n)
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+// ---- Settings ---------------------------------------------------------------------------------
+
 fn settings_path() -> PathBuf {
-    cache_dir().parent().map(|p| p.join("settings.txt")).unwrap_or_else(|| PathBuf::from("settings.txt"))
+    app_data_dir().join("settings.txt")
 }
 
-/// Whether the GPU renderer was chosen (default: no, to keep memory use low).
-pub fn load_gpu() -> bool {
-    fs::read_to_string(settings_path()).map(|s| s.lines().any(|l| l.trim() == "gpu=1")).unwrap_or(false)
+/// One lock for every read and write of `settings.txt`. Settings are written from the UI thread
+/// but read from background work too (the picture and cache folders), and a change is a
+/// read-modify-write of the whole file: without the lock two changes could drop each other's key.
+static SETTINGS_LOCK: Mutex<()> = Mutex::new(());
+
+fn settings_lock() -> std::sync::MutexGuard<'static, ()> {
+    SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-pub fn save_gpu(on: bool) {
+/// Reads a text setting from `settings.txt` (lines of `key=value`).
+pub fn setting_str(key: &str) -> Option<String> {
+    let _guard = settings_lock();
+    let text = fs::read_to_string(settings_path()).ok()?;
+    text.lines()
+        .filter_map(|l| l.split_once('='))
+        .find(|(k, _)| k.trim() == key)
+        .map(|(_, v)| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// Stores (or with `None`, removes) a text setting, keeping the other lines as they are.
+pub fn set_setting_str(key: &str, value: Option<&str>) {
+    use std::io::Write;
+    let _guard = settings_lock();
     let path = settings_path();
     if let Some(dir) = path.parent() {
         let _ = fs::create_dir_all(dir);
     }
-    let _ = fs::write(path, if on { "gpu=1\n" } else { "gpu=0\n" });
+    let mut lines: Vec<String> = fs::read_to_string(&path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.split_once('=').is_none_or(|(k, _)| k.trim() != key))
+        .map(str::to_string)
+        .collect();
+    if let Some(v) = value {
+        lines.push(format!("{key}={v}"));
+    }
+    let text = lines.join("\n") + "\n";
+    // Write a temp file, flush it to disk, then rename it over the old one. A crash or power cut
+    // leaves either the old file or the new one, never a half-written one (which would silently
+    // reset the picture folder and every other setting to the defaults).
+    let tmp = path.with_extension(format!("txt.{}.tmp", std::process::id()));
+    let written = (|| {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()
+    })();
+    let renamed = written.is_ok()
+        && (0..5).any(|i| {
+            if i > 0 {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            fs::rename(&tmp, &path).is_ok()
+        });
+    if !renamed {
+        // The file is held open elsewhere (an editor, a scanner): better a plain write than a
+        // lost setting.
+        let _ = fs::remove_file(&tmp);
+        let _ = fs::write(&path, text);
+    }
+}
+
+/// Reads a yes/no setting (`key=1` or `key=0`).
+pub fn setting(key: &str, default: bool) -> bool {
+    setting_str(key).map_or(default, |v| v == "1")
+}
+
+pub fn set_setting(key: &str, on: bool) {
+    set_setting_str(key, Some(if on { "1" } else { "0" }));
+}
+
+/// Whether the GPU renderer was chosen (default: no, to keep memory use low).
+pub fn load_gpu() -> bool {
+    setting("gpu", false)
+}
+
+pub fn save_gpu(on: bool) {
+    set_setting("gpu", on);
 }
 
 impl Entry {
     /// Identity of the picture, stable across list reloads (unlike its position in the list).
     pub fn key(&self) -> String {
         format!("{}_{}", self.date, self.len)
-    }
-}
-
-#[cfg(test)]
-mod bench {
-    use super::*;
-    use std::time::Instant;
-
-    /// `cargo test --release bench_cold_thumbs -- --ignored --nocapture`
-    #[test]
-    #[ignore]
-    fn bench_cold_thumbs() {
-        let src: Vec<PathBuf> = scan().into_iter().take(12).map(|e| e.path).collect();
-        let dir = std::env::temp_dir().join("bw_bench");
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let mut files = Vec::new();
-        for (i, s) in src.iter().enumerate() {
-            let f = dir.join(format!("bing_2009-01-{:02}.jpg", i + 1));
-            fs::hard_link(s, &f).unwrap();
-            files.push(f);
-        }
-        let mut t_thumb = Vec::new();
-        for f in &files {
-            let t = Instant::now();
-            thumb_pixels(f).unwrap();
-            t_thumb.push(t.elapsed().as_millis());
-        }
-        let t = Instant::now();
-        for f in &files {
-            thumb_pixels(f).unwrap();
-        }
-        let warm = t.elapsed().as_millis() as f64 / files.len() as f64;
-        let t = Instant::now();
-        let p = cached(&files[0], Kind::Preview).unwrap();
-        let prev = t.elapsed().as_millis();
-        println!("cold thumbnail ms per image: {t_thumb:?}");
-        println!("avg cold = {:.0} ms, warm (cached PNG -> pixels) = {warm:.1} ms, cold preview = {prev} ms", t_thumb.iter().sum::<u128>() as f64 / t_thumb.len() as f64);
-        let _ = fs::remove_dir_all(&dir);
-        let _ = p;
     }
 }

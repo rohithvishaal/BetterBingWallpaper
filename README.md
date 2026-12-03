@@ -25,12 +25,12 @@ First start with no pictures yet. The bar under the title shows the download.
 
 The exe is not code-signed, so Windows SmartScreen may warn about it. Choose "More info", then "Run anyway". The release page lists the SHA-256 of the file so you can compare it with the one you downloaded.
 
-To have it start when you sign in, switch on "Start with Windows" at the bottom right of the window. It then starts hidden in the tray.
+To have it start when you sign in, open Settings and switch on "Start with Windows". It then starts hidden in the tray.
 
 ## What it does
 
 - Downloads the 4K (3840x2160) JPEG of each day's picture, or the 1920x1080 one if 4K is not available.
-- Sets the newest picture as the wallpaper (Fill style) when it downloads it. Pictures you pick yourself are not replaced until the next new day arrives.
+- Sets the newest picture as the wallpaper (Fill style) when it downloads it. Pictures you pick yourself are not replaced until the next new day arrives. If the app was closed before it could set a new picture, it sets it at the next start.
 - Fills in missed days. Bing only serves the last 15 days, so a gap longer than that cannot be recovered.
 - Shows a download bar under the title while pictures are coming in. When it finishes, a note such as "Downloaded 15 new pictures" replaces the picture count for a few seconds.
 - Shows the title, location and photographer of the selected picture.
@@ -38,9 +38,9 @@ To have it start when you sign in, switch on "Start with Windows" at the bottom 
 
 The details are text only: the picture files contain no EXIF or GPS data, and Bing does not publish coordinates, so the app cannot show a map position.
 
-Pictures are saved as `bing_YYYY-MM-DD.jpg` in `%USERPROFILE%\Pictures\wallpapers`, each with a `.json` file next to it that holds Bing's details. The date in the name is the one Bing gives the picture. Older pictures in that folder that have no `.json` file are matched to Bing's feed by file size when possible. Otherwise they show only their date.
+Pictures are saved as `bing_YYYY-MM-DD.jpg` in a `wallpapers` folder inside your Pictures folder (you can choose another one in Settings), each with a `.json` file next to it that holds Bing's details. The date in the name is the one Bing gives the picture. Older pictures in that folder that have no `.json` file are matched to Bing's feed by file size when possible. Otherwise they show only their date.
 
-The app creates the folder if it does not exist. It never deletes pictures from it. The folder is fixed: the app always uses `%USERPROFILE%\Pictures\wallpapers`, even if Windows redirects your Pictures folder elsewhere (for example to OneDrive), and there is no setting to change it.
+The app creates the folder if it does not exist and never deletes pictures from it. The default follows Windows if your Pictures folder is redirected, for example to OneDrive. If `%USERPROFILE%\Pictures\wallpapers` already exists, it keeps using that one.
 
 ## Using it
 
@@ -52,25 +52,47 @@ The app creates the folder if it does not exist. It never deletes pictures from 
 
 Clicking the orange card selects the current wallpaper and clears any filters that hide it.
 
+## Settings
+
+The Settings button next to Refresh opens these in the right-hand pane:
+
+- Picture folder. "Change..." opens a folder picker. If the current folder has pictures, the app asks whether to move them: Yes moves them (with a progress bar), No leaves them where they are and saves new pictures in the new folder, Cancel keeps the current folder. A picture that already exists in the new folder is never overwritten. If the wallpaper was one of the moved pictures, Windows is pointed at its new location.
+- Thumbnail cache. "Change..." picks another folder for the thumbnails and previews; the old copies are deleted because they can be made again. "Clear cache" deletes them now and shows how much space that freed. In either case only files the app made (named `bing_..._t2.png` or `bing_..._p.jpg`) are deleted, so a folder that holds other files is safe to use.
+- Start with Windows, Auto-update and GPU rendering switches.
+
 ## Checking for new pictures
 
-The app checks Bing when it starts, when you open the window from the tray, when you press Refresh, and about every 2 hours while it runs. If a check fails, for example because the network is not up yet after waking, it tries again within 10 minutes. Nothing else is contacted. The only address it connects to is `www.bing.com`.
+The app checks Bing when it starts, when you open the window from the tray, when you press Refresh, and about every 2 hours while it runs. If a check fails, for example because the network is not up yet after waking, it tries again within 10 minutes. Pictures come from `www.bing.com`. The update check below is the only other network use.
+
+## Updates
+
+From version 1.1.0 the app updates itself from this repository's releases. Version 1.0.0 has no updater, so download 1.1.0 once by hand.
+
+- At startup and then once a day it asks GitHub (`api.github.com`) for the latest release. If that is newer, it downloads the attached exe from GitHub next to the running one, as `better-bing-wallpaper.exe.new`.
+- The download is used only if its SHA-256 matches the digest GitHub publishes for the file. Otherwise it is deleted and the app keeps running as it was.
+- If the window is closed (the app is in the tray), the new version is installed as soon as the app is not downloading pictures, moving them or changing the wallpaper, and it starts hidden in the tray. If the window is open, an "Update" button appears where Refresh normally is; it is greyed out while the app is busy, and closing the window installs the update too.
+- Installing renames the running exe to `better-bing-wallpaper.exe.old`, puts the new one in its place and starts it. The new copy deletes the `.old` file.
+- Switch off "Auto-update" in Settings to stop the checks. This also deletes a downloaded update that has not been installed yet. Settings also shows the running version.
+
+The exe needs to sit in a folder you can write to, such as your Downloads folder or `%LOCALAPPDATA%\Programs`. In a protected folder like `C:\Program Files` the update fails with a message and the app carries on. A copy built from source and run from its Cargo `target` folder never replaces itself.
 
 ## Without internet
 
 The pictures you already have keep working. When Bing cannot be reached, the line under the title reads "Can't reach Bing. Will retry shortly.", and on a first start with no pictures the grid says to check your connection. The app tries again within 10 minutes. A download that breaks halfway is deleted and fetched again on the next attempt. Opening a picture, searching and setting a wallpaper do not need a connection.
+
+If the picture folder cannot be written to, for example because its drive is unplugged or you have no write access, the line under the title reads "Can't save to the picture folder." instead, and an empty grid names the folder. Nothing is downloaded until the folder works again, and the app checks it again every 10 minutes.
 
 ## Memory and speed
 
 Measured on one PC, Windows 11, 2560x1440 at 150% scaling:
 
 - CPU rendering (the default): about 30 to 40 MB of private memory with the window open.
-- GPU rendering (the "GPU" switch, which restarts the app): about 250 to 300 MB. Redraws during a scroll took about 7 ms, against 25 to 45 ms with CPU rendering.
+- GPU rendering (the switch in Settings, which restarts the app): about 250 to 300 MB. Redraws during a scroll took about 7 ms, against 25 to 45 ms with CPU rendering.
 - With 3,650 pictures in the folder (ten years), memory stayed flat while scrolling from one end to the other and back. Only the thumbnails near the visible rows are kept.
 - A thumbnail that has not been made before takes about 70 ms, and two are made at a time. After you jump far down the list, the visible screen fills in within about a second.
 - Typing in the search box takes about 2 ms per keystroke at 3,650 pictures.
 
-Thumbnails and larger previews are cached in `%LOCALAPPDATA%\bing-wall\cache`. At startup the app keeps the 200 most recent previews and deletes older ones. The GPU setting is stored in `%LOCALAPPDATA%\bing-wall\settings.txt`.
+Thumbnails and larger previews are cached in `%LOCALAPPDATA%\bing-wall\cache` unless you choose another folder. At startup the app keeps the 200 most recent previews and deletes older ones. Settings are stored in `%LOCALAPPDATA%\bing-wall\settings.txt`.
 
 ## Build from source
 
@@ -90,14 +112,18 @@ Open a new terminal so the compiler is on your PATH, then:
 
 The exe is written to `target\release\better-bing-wallpaper.exe` and is about 10 MB. It only depends on DLLs that ship with Windows.
 
-The app is built with [iced](https://github.com/iced-rs/iced) 0.14, with `tray-icon` for the tray and `ureq` for downloads. To test against a different folder, set the `BING_WALL_DIR` environment variable before starting it. In that mode the app does not set the wallpaper by itself.
+The app is built with [iced](https://github.com/iced-rs/iced) 0.14, with `tray-icon` for the tray and `ureq` for downloads.
 
 ## Not tested
 
 - Windows 10, and any display setup other than the one above.
 - The tray menu entries "Set latest as wallpaper" and "Quit", and clicking the tray icon with the left button.
 - Clicking the orange card at the top while a filter hides the current wallpaper.
-- A download that breaks halfway. Having no internet at all was tested, by pointing the app at an unreachable proxy.
+- A download from Bing that breaks halfway. It was tested only against a local server that closed the connection early or sent nothing, and the broken file was deleted each time. Having no internet at all was tested, by pointing the app at an unreachable proxy.
+- An update served by the real GitHub. Updating was tested against a local stand-in for GitHub's release API that served a newer build: with the window hidden, with it open, on closing it, and with a wrong SHA-256, which was refused. The first real update will be from 1.1.0 to whatever comes next.
+- An update when the exe sits in a folder the user cannot write to.
+- A picture folder or thumbnail cache on a network share, including one that disconnects. The app checks these folders in the background so a slow share does not freeze the window, but this was only tried with a share address that does not answer.
+- A disk that fills up while pictures download. The app tests the folder by writing a tiny file, which can still succeed on a full disk, so this case may be reported as "Can't reach Bing".
 - The fallback to CPU rendering on a PC with no usable GPU.
 - Bing regions other than en-US. The app asks for the en-US feed.
 - Moving the exe after turning on "Start with Windows". The startup entry stores the exe's path, so turn the switch off and on again after moving it.

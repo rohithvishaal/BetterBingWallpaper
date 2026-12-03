@@ -2,6 +2,7 @@
 
 mod data;
 mod sys;
+mod update;
 
 use std::{collections::HashMap, path::PathBuf};
 
@@ -10,7 +11,7 @@ use iced::{
     Alignment, Background, Border, Color, ContentFit, Element, Length, Size, Subscription, Task, Theme,
     futures::{SinkExt, StreamExt},
     mouse,
-    widget::{button, column, container, image, mouse_area, pick_list, pin, progress_bar, row, scrollable, space, stack, text, text_input, toggler, tooltip},
+    widget::{button, column, container, image, mouse_area, pick_list, pin, progress_bar, row, scrollable, space, stack, text, text_input, toggler},
     window,
 };
 use tray_icon::{
@@ -106,14 +107,41 @@ enum Message {
     Synced(Result<data::SyncReport, String>),
     SyncProgress(data::Progress),
     ClearNotice(u64),
-    Thumb(u64, String, Option<image::Handle>),
-    PreviewReady(String, Option<PathBuf>),
+    Thumb(u64, String, ThumbReply),
+    PreviewReady(String, PreviewReply),
     Select(usize),
     SetWallpaper,
     WallpaperSet(Result<String, String>),
     Refresh,
     ToggleGpu(bool),
     ToggleAutostart(bool),
+    ToggleAutoUpdate(bool),
+    UpdateChecked(Result<Option<update::Release>, String>),
+    UpdateDownloaded(Result<(String, PathBuf), String>),
+    InstallUpdate,
+    /// Install a downloaded update if the app is idle and the window is closed.
+    MaybeInstall,
+    /// The wallpaper was pointed at a moved picture's new place.
+    Reapplied,
+    OpenSettings,
+    CloseSettings,
+    ChoosePicturesDir,
+    PicturesDirChosen(Option<PathBuf>),
+    /// Answer to "move the existing pictures?": Some(true) move, Some(false) leave them, None
+    /// cancel; with the number of pictures in the old folder.
+    MoveAnswer(PathBuf, Option<bool>, usize),
+    /// The chosen picture folder cannot be used; the reason.
+    FolderRefused(String),
+    MoveProgress(usize, usize),
+    /// (old folder, new folder, whether the old folder is still there, result)
+    MoveDone(PathBuf, PathBuf, bool, Result<data::MoveReport, String>),
+    ChooseCacheDir,
+    CacheDirChosen(Option<PathBuf>),
+    /// The chosen cache folder was test-written (off the UI thread): can it be used?
+    CacheDirChecked(PathBuf, Result<(), String>),
+    ClearCache,
+    CacheCleared(u64),
+    CacheSized(u64),
     CloseRequested(window::Id),
     TrayMenu(String),
     TrayShow,
@@ -139,6 +167,36 @@ enum Nav {
     End,
 }
 
+/// A thumbnail job's result, as the UI sees it.
+#[derive(Debug, Clone)]
+enum ThumbReply {
+    Ready(image::Handle),
+    /// Not attempted (scrolled away or the list changed); it will be asked for again when needed.
+    Dropped,
+    /// The picture could not be read; not asked for again until the list reloads.
+    Failed,
+}
+
+/// A preview job's result.
+#[derive(Debug, Clone)]
+enum PreviewReply {
+    /// The preview's JPEG bytes, read off the UI thread (the cache folder may be a network share).
+    Ready(Vec<u8>),
+    /// A newer preview was asked for before this one started.
+    Skipped,
+    Failed,
+}
+
+enum UpdateState {
+    Idle,
+    /// Asking GitHub for the latest release. Only one check or download runs at a time.
+    Checking,
+    Downloading,
+    /// A verified new exe is waiting next to the running one: (version, path).
+    Ready(String, PathBuf),
+}
+
+#[derive(Clone, PartialEq)]
 enum Status {
     Idle,
     Ok(String),
@@ -168,11 +226,44 @@ struct App {
     /// Bumped whenever the list changes, so replies to thumbnail jobs from an older list are ignored.
     generation: u64,
     autostart: bool,
+    /// Self-update from GitHub releases (setting "autoupdate", on by default).
+    auto_update: bool,
+    update: UpdateState,
+    last_update_check: Option<std::time::SystemTime>,
+    /// Whether the window is on screen (false while it sits in the tray).
+    visible: bool,
+    settings_open: bool,
+    /// Changes whenever the right-hand pane's content changes; see `update`.
+    detail_epoch: u64,
+    pictures_dir: PathBuf,
+    cache_dir: PathBuf,
+    cache_bytes: Option<u64>,
+    /// (done, total) while pictures are being moved to a new folder.
+    moving: Option<(usize, usize)>,
+    /// True from "Change..." on the picture folder until the choice is made or cancelled. No sync
+    /// starts meanwhile, so nothing is downloaded into a folder that is about to be moved.
+    choosing_folder: bool,
+    /// Wallpaper changes under way (an update must not exit in the middle of one). A count, since
+    /// the startup catch-up and a fresh download can each start one at nearly the same time.
+    applying: u32,
+    /// False until the first scan after startup, which applies a newest picture that was
+    /// downloaded but never applied (the app closed in between).
+    startup_scanned: bool,
+    /// True from "Change..." on the cache folder until the new folder is chosen and checked, or the
+    /// picker is cancelled (an update must not close the picker or exit mid-change).
+    cache_dialog_open: bool,
     /// Started hidden in the tray: nothing is loaded for display until the window is first opened.
     hidden: bool,
     last_sync_ok: Option<std::time::SystemTime>,
     sync_failed: bool,
+    /// Why the last sync could not save pictures, when the folder (not the network) was at fault.
+    folder_problem: Option<String>,
     loading: std::collections::HashSet<String>,
+    /// Pictures whose thumbnail could not be made (missing or damaged file). Not retried until the
+    /// list is reloaded or filtered again, so a broken file cannot keep the workers busy.
+    failed_thumbs: std::collections::HashSet<String>,
+    /// Key of the selected picture when its preview could not be made.
+    preview_failed: Option<String>,
     last_first: usize,
     last_wheel: Option<std::time::Instant>,
     wheel_streak: u32,
@@ -252,7 +343,7 @@ fn tray_worker() -> impl iced::futures::Stream<Item = Message> {
 
 impl App {
     fn new() -> (Self, Task<Message>) {
-        let app = App {
+        let mut app = App {
             all: Vec::new(),
             entries: Vec::new(),
             query: String::new(),
@@ -268,10 +359,27 @@ impl App {
             pending_apply: None,
             generation: 0,
             autostart: sys::autostart_enabled(),
+            auto_update: data::setting("autoupdate", true),
+            update: UpdateState::Idle,
+            last_update_check: None,
+            visible: !std::env::args().any(|a| a == "--background"),
+            settings_open: false,
+            detail_epoch: 0,
+            pictures_dir: data::wall_dir(),
+            cache_dir: data::cache_dir(),
+            cache_bytes: None,
+            moving: None,
+            choosing_folder: false,
+            applying: 0,
+            startup_scanned: false,
+            cache_dialog_open: false,
             hidden: std::env::args().any(|a| a == "--background"),
             last_sync_ok: None,
             sync_failed: false,
+            folder_problem: None,
             loading: Default::default(),
+            failed_thumbs: Default::default(),
+            preview_failed: None,
             last_first: usize::MAX,
             last_wheel: None,
             wheel_streak: 0,
@@ -290,10 +398,33 @@ impl App {
             win: None,
             _tray: build_tray(),
         };
+        // A move cut short last time (reboot, crash, forced exit) is finished now. It only moves
+        // what is still in the old folder and never overwrites, so running it again is safe.
+        let resume_move = match data::setting_str("move_from").map(PathBuf::from) {
+            Some(from) if same_folder(&from, &data::wall_dir()) => {
+                data::set_setting_str("move_from", None);
+                Task::none()
+            }
+            // Whether the old folder is there is found out by the move itself, off the UI thread
+            // (a disconnected network share can take many seconds to answer). If it is not there,
+            // MoveDone keeps the note and says so, and the move is finished once it is back.
+            Some(from) => {
+                app.moving = Some((0, 0));
+                Task::run(move_stream(from, data::wall_dir()), |message| message)
+            }
+            None => Task::none(),
+        };
+        // Remove what an earlier update left behind. Done here, before the update check starts,
+        // so it can never delete a `.new` that the check is in the middle of downloading.
+        update::clean_up();
+        // Look for a new version of the app at startup (then once a day, from the ticker).
+        let check_update = app.update_check_task();
         let task = Task::batch([
+            resume_move,
             window::oldest().map(Message::WinId),
             Task::perform(async { data::scan() }, Message::Scanned),
             Task::perform(async { data::prune_cache() }, |_| Message::Trimmed),
+            check_update,
         ]);
         (app, task)
     }
@@ -342,11 +473,13 @@ impl App {
         Task::perform(
             async move {
                 if LATEST.load(std::sync::atomic::Ordering::SeqCst) != ticket {
-                    return None;
+                    return PreviewReply::Skipped;
                 }
                 data::cached(&path, Kind::Preview)
+                    .and_then(|p| std::fs::read(p).ok())
+                    .map_or(PreviewReply::Failed, PreviewReply::Ready)
             },
-            move |p| Message::PreviewReady(key, p),
+            move |reply| Message::PreviewReady(key, reply),
         )
     }
 
@@ -444,6 +577,8 @@ impl App {
         // Queued jobs carry row numbers from the old list; start over so they are re-ranked.
         data::clear_queue();
         self.loading.clear();
+        self.failed_thumbs.clear();
+        self.preview_failed = None;
         self.generation += 1;
         let mut tasks = vec![self.ensure_thumbs(true)];
         if let (Some(i), None) = (self.selected, &self.preview) {
@@ -500,7 +635,11 @@ impl App {
         let mut requests = Vec::new();
         for (e, row, pin) in wanted {
             let key = e.key();
-            if self.thumbs.contains_key(&key) || self.loading.contains(&key) || !seen.insert(key.clone()) {
+            if self.thumbs.contains_key(&key)
+                || self.loading.contains(&key)
+                || self.failed_thumbs.contains(&key)
+                || !seen.insert(key.clone())
+            {
                 continue;
             }
             requests.push((key, e.path.clone(), row, pin));
@@ -509,9 +648,14 @@ impl App {
         let mut tasks = Vec::new();
         for (key, path, row, pin) in requests {
             self.loading.insert(key.clone());
-            tasks.push(Task::perform(data::request_thumb(path, row, pin), move |px| {
-                // Pixels were decoded on a worker thread; wrapping them is free.
-                Message::Thumb(generation, key, px.map(|(w, h, p)| image::Handle::from_rgba(w, h, p)))
+            tasks.push(Task::perform(data::request_thumb(path, row, pin), move |outcome| {
+                let reply = match outcome {
+                    // Pixels were decoded on a worker thread; wrapping them is free.
+                    data::ThumbOutcome::Ready(w, h, px) => ThumbReply::Ready(image::Handle::from_rgba(w, h, px)),
+                    data::ThumbOutcome::Dropped => ThumbReply::Dropped,
+                    data::ThumbOutcome::Failed => ThumbReply::Failed,
+                };
+                Message::Thumb(generation, key, reply)
             }));
         }
         Task::batch(tasks)
@@ -530,7 +674,61 @@ impl App {
         Task::none()
     }
 
+    /// Asks GitHub whether a newer version exists (at most once a day; retried sooner if the
+    /// check itself failed). Does nothing when updates are off or this is a developer build.
+    fn update_check_task(&mut self) -> Task<Message> {
+        if !self.auto_update || !update::can_self_update() || !matches!(self.update, UpdateState::Idle) {
+            return Task::none();
+        }
+        self.last_update_check = Some(std::time::SystemTime::now());
+        self.update = UpdateState::Checking;
+        Task::perform(async { update::check() }, Message::UpdateChecked)
+    }
+
+    /// Busy means: downloading, moving pictures, changing the wallpaper, or a folder picker open.
+    /// An update never installs (and exits) in the middle of any of these.
+    fn busy(&self) -> bool {
+        self.syncing || self.moving.is_some() || self.applying > 0 || self.choosing_folder || self.cache_dialog_open
+    }
+
+    /// Installs a downloaded update if the window is closed and the app is idle. Called whenever
+    /// the app becomes idle, so an update that had to wait goes in at the first quiet moment.
+    fn maybe_install(&mut self) -> Task<Message> {
+        if self.auto_update && matches!(self.update, UpdateState::Ready(..)) && !self.visible && !self.busy() {
+            self.install_update()
+        } else {
+            Task::none()
+        }
+    }
+
+    /// Puts the downloaded version in place and starts it. The new copy opens hidden in the tray
+    /// when this one is hidden, so an update never pops a window up by itself.
+    fn install_update(&mut self) -> Task<Message> {
+        let UpdateState::Ready(version, path) = &self.update else { return Task::none() };
+        let version = version.clone();
+        match update::install(path) {
+            Ok(exe) => {
+                if sys::start_new_copy(&exe, !self.visible) {
+                    iced::exit()
+                } else {
+                    self.update = UpdateState::Idle;
+                    self.status = Status::Err(format!("Version {version} is installed. Restart the app to use it."));
+                    Task::none()
+                }
+            }
+            Err(e) => {
+                self.update = UpdateState::Idle;
+                self.status = Status::Err(format!("Update failed: {e}"));
+                Task::none()
+            }
+        }
+    }
+
     fn sync_task(&mut self) -> Task<Message> {
+        // Never download while pictures are being moved, or while a new folder is being chosen.
+        if self.moving.is_some() || self.choosing_folder {
+            return Task::none();
+        }
         self.syncing = true;
         self.progress = None;
         Task::run(sync_stream(), |message| message)
@@ -541,6 +739,7 @@ impl App {
         // The wallpaper may have been changed outside the app while we were in the tray.
         self.current = self.find_current();
         // First time the window is shown after a hidden start: load what it displays now.
+        self.visible = true;
         let first_show = std::mem::replace(&mut self.hidden, false);
         let thumbs = if first_show { self.ensure_thumbs(true) } else { Task::none() };
         let reload = match self.selected {
@@ -561,6 +760,7 @@ impl App {
 
     fn apply(&mut self, i: usize) -> Task<Message> {
         let Some(e) = self.entries.get(i) else { return Task::none() };
+        self.applying += 1;
         let (path, date) = (e.path.clone(), e.date.clone());
         Task::perform(
             async move { sys::set_wallpaper(&path).map(|_| date) },
@@ -568,14 +768,110 @@ impl App {
         )
     }
 
+    /// The newest picture date in the folder (`YYYY-MM-DD`, so text order is date order).
+    fn newest_date(&self) -> Option<String> {
+        self.all.iter().map(|e| e.date.as_str()).max().map(str::to_string)
+    }
+
+    /// Records that the wallpaper is settled up to the newest picture on disk. Stored as the
+    /// newest date, not the date of the picture just applied: a picture picked by hand from an
+    /// older day must not make the newest one look unapplied at the next start.
+    fn note_applied(&self) {
+        let Some(newest) = self.newest_date() else { return };
+        if data::setting_str("last_applied").is_none_or(|stored| stored < newest) {
+            data::set_setting_str("last_applied", Some(&newest));
+        }
+    }
+
+    /// At startup: if a picture newer than the last one applied is on disk (downloaded just
+    /// before the app was closed or the PC shut down), make it the wallpaper now.
+    fn apply_missed(&mut self) -> Task<Message> {
+        let Some(newest) = self.newest_date() else {
+            // An empty folder (a fresh install): whatever arrives from now on is new. Without this
+            // a first download cut short by closing the app would look like "first start with this
+            // version" next time, and never be applied.
+            if data::setting_str("last_applied").is_none() {
+                data::set_setting_str("last_applied", Some("0000-00-00"));
+            }
+            return Task::none();
+        };
+        match data::setting_str("last_applied") {
+            // First start with this version: nothing is known to be missed, and replacing a
+            // wallpaper the user picked would break the "your pick stays" promise.
+            None => {
+                data::set_setting_str("last_applied", Some(&newest));
+                Task::none()
+            }
+            Some(last) if last < newest => {
+                if self.current.as_ref().is_some_and(|c| c.date == newest) {
+                    data::set_setting_str("last_applied", Some(&newest)); // already on screen
+                    Task::none()
+                } else {
+                    self.apply_date(&newest)
+                }
+            }
+            Some(_) => Task::none(),
+        }
+    }
+
     /// Applies the picture of the given date, whether or not the filters currently show it.
     fn apply_date(&mut self, date: &str) -> Task<Message> {
         let Some(e) = self.all.iter().find(|e| e.date == date) else { return Task::none() };
         let (path, date) = (e.path.clone(), e.date.clone());
+        self.applying += 1;
         Task::perform(async move { sys::set_wallpaper(&path).map(|_| date) }, Message::WallpaperSet)
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        // The software renderer repaints only the areas it thinks changed, and when the text in the
+        // right-hand pane changes it can leave the edges of the old letters behind. For messages that
+        // change that pane, nudge its background colour (by an invisible 1/255) so the whole pane is
+        // repainted. Scrolling and thumbnail loading do not touch the pane and are left alone,
+        // except the thumbnail of the selected picture, which the pane shows until its preview is
+        // ready. The status line can change after almost any message (a failed install, a folder
+        // problem, a refused setting), so a change in it triggers the repaint as well (below).
+        let selected_thumb = match &message {
+            Message::Thumb(_, key, _) => {
+                self.selected.and_then(|i| self.entries.get(i)).is_some_and(|e| e.key() == *key)
+            }
+            _ => false,
+        };
+        let pane_changes = selected_thumb
+            || matches!(
+            message,
+            Message::Select(_)
+                | Message::SelectCurrent
+                | Message::PreviewReady(..)
+                | Message::OpenSettings
+                | Message::CloseSettings
+                | Message::Scanned(_)
+                | Message::Reloaded(_)
+                | Message::WallpaperSet(_)
+                | Message::Query(_)
+                | Message::Year(_)
+                | Message::Month(_)
+                | Message::Day(_)
+                | Message::ClearFilters
+                | Message::CacheSized(_)
+                | Message::CacheCleared(_)
+                | Message::MoveProgress(..)
+                | Message::MoveDone(..)
+                | Message::Synced(_)
+                | Message::UpdateDownloaded(_)
+                | Message::ToggleAutostart(_)
+                | Message::ToggleAutoUpdate(_)
+                | Message::CacheDirChecked(..)
+        );
+        let status_before = self.status.clone();
+        let task = self.update_inner(message);
+        // One step at most: the colour flips on odd/even, so two steps would cancel out.
+        if pane_changes || self.status != status_before {
+            self.detail_epoch = self.detail_epoch.wrapping_add(1);
+        }
+        task
+    }
+
+    fn update_inner(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Query(q) => {
                 self.query = q;
@@ -631,21 +927,385 @@ impl App {
             Message::Scanned(entries) => {
                 let keep = self.selected.and_then(|i| self.entries.get(i)).map(|e| e.date.clone());
                 let load = self.load(entries, keep);
+                let catch_up = if self.startup_scanned { Task::none() } else { self.apply_missed() };
+                self.startup_scanned = true;
                 // Cheap date check against Bing; downloads missed days only when needed.
                 let sync = if self.syncing { Task::none() } else { self.sync_task() };
-                Task::batch([load, sync])
+                Task::batch([load, catch_up, sync])
             }
             Message::AutoSync => {
                 // The ticker fires every 10 minutes. Sync when the last good check is over 2 hours
                 // old (wall clock, so time spent asleep counts) or the last attempt failed, e.g.
                 // because the network was not up yet after waking.
+                let update_due = self
+                    .last_update_check
+                    .is_none_or(|t| t.elapsed().map_or(true, |d| d.as_secs() >= 24 * 60 * 60));
+                let update = if update_due { self.update_check_task() } else { Task::none() };
                 let due = self.sync_failed
                     || self.last_sync_ok.is_none_or(|t| t.elapsed().map_or(true, |d| d.as_secs() >= 2 * 60 * 60));
-                if self.syncing || !due {
-                    Task::none()
+                let sync = if self.syncing || !due { Task::none() } else { self.sync_task() };
+                Task::batch([sync, update])
+            }
+            Message::ToggleAutoUpdate(on) => {
+                self.auto_update = on;
+                data::set_setting("autoupdate", on);
+                if on {
+                    // A check or download still running from before keeps going and is used;
+                    // a new check starts only when nothing is under way.
+                    if matches!(self.update, UpdateState::Idle) {
+                        self.last_update_check = None;
+                    }
+                    self.update_check_task()
                 } else {
-                    self.sync_task()
+                    // Off means off: a downloaded update that has not been installed is thrown
+                    // away. Leave Ready first, so nothing can install the file while it goes.
+                    // A check or download still running is discarded when it reports back.
+                    if matches!(self.update, UpdateState::Ready(..)) {
+                        if let UpdateState::Ready(_, path) = std::mem::replace(&mut self.update, UpdateState::Idle) {
+                            let _ = std::fs::remove_file(&path);
+                        }
+                    }
+                    Task::none()
                 }
+            }
+            Message::UpdateChecked(result) => match result {
+                Ok(Some(release)) if self.auto_update => {
+                    self.update = UpdateState::Downloading;
+                    let version = release.version.clone();
+                    Task::perform(
+                        async move { update::download(&release).map(|path| (version, path)) },
+                        Message::UpdateDownloaded,
+                    )
+                }
+                Ok(_) => {
+                    // Up to date, or auto-update was switched off while asking.
+                    self.update = UpdateState::Idle;
+                    Task::none()
+                }
+                Err(_) => {
+                    // Offline or GitHub unreachable: try again at the next 10-minute tick.
+                    self.update = UpdateState::Idle;
+                    self.last_update_check = None;
+                    Task::none()
+                }
+            },
+            Message::UpdateDownloaded(result) => match result {
+                Ok((_, path)) if !self.auto_update => {
+                    // Switched off while downloading: throw the file away.
+                    self.update = UpdateState::Idle;
+                    let _ = std::fs::remove_file(&path);
+                    Task::none()
+                }
+                Ok((version, path)) => {
+                    self.update = UpdateState::Ready(version, path);
+                    // In the tray: install as soon as the app is idle. On screen: wait for "Update"
+                    // or for the window to be closed.
+                    self.maybe_install()
+                }
+                Err(e) => {
+                    self.update = UpdateState::Idle;
+                    if self.auto_update {
+                        self.status = Status::Err(format!("Update download failed: {e}"));
+                    }
+                    Task::none()
+                }
+            },
+            Message::InstallUpdate => {
+                if self.busy() || !self.auto_update {
+                    Task::none() // the button is disabled while busy; this is a second guard
+                } else {
+                    self.install_update()
+                }
+            }
+            Message::MaybeInstall => self.maybe_install(),
+            Message::Reapplied => {
+                self.applying = self.applying.saturating_sub(1);
+                self.maybe_install()
+            }
+            Message::OpenSettings => {
+                self.settings_open = true;
+                // An error from earlier (another screen, an old attempt) does not belong here.
+                self.status = Status::Idle;
+                self.pictures_dir = data::wall_dir();
+                self.cache_dir = data::cache_dir();
+                self.cache_bytes = None;
+                let dir = self.cache_dir.clone();
+                Task::perform(async move { data::cache_size(&dir) }, Message::CacheSized)
+            }
+            Message::CloseSettings => {
+                self.settings_open = false;
+                Task::none()
+            }
+            Message::CacheSized(bytes) => {
+                self.cache_bytes = Some(bytes);
+                Task::none()
+            }
+            Message::ChoosePicturesDir => {
+                // No sync may start until the choice is made (see `sync_task`).
+                self.choosing_folder = true;
+                self.status = Status::Idle;
+                let start = self.pictures_dir.clone();
+                Task::perform(
+                    async move {
+                        rfd::FileDialog::new()
+                            .set_title("Choose the folder for your pictures")
+                            .set_directory(&start)
+                            .pick_folder()
+                    },
+                    Message::PicturesDirChosen,
+                )
+            }
+            Message::PicturesDirChosen(None) => {
+                self.choosing_folder = false;
+                self.maybe_install()
+            }
+            Message::PicturesDirChosen(Some(new)) => {
+                let old = data::wall_dir();
+                if same_folder(&old, &new) {
+                    self.choosing_folder = false;
+                    return Task::none();
+                }
+                // Checking the folder, counting the pictures and asking all happen off the UI
+                // thread: on a slow network folder they can take a while.
+                Task::perform(
+                    async move {
+                        if let Err(e) = data::check_picture_dir(&new) {
+                            return Message::FolderRefused(format!("Can't save pictures in that folder: {e}"));
+                        }
+                        let count = data::count_pictures(&old);
+                        if count == 0 {
+                            // Nothing to move: just start using the new folder.
+                            return Message::MoveAnswer(new, Some(false), 0);
+                        }
+                        let answer = rfd::MessageDialog::new()
+                            .set_title("Move your pictures?")
+                            .set_level(rfd::MessageLevel::Info)
+                            .set_description(format!(
+                                "Move the {count} pictures from\n{}\nto\n{}?\n\n\
+                                 Yes moves them to the new folder.\n\
+                                 No leaves them where they are and saves new pictures in the new folder.\n\
+                                 Cancel keeps the current folder.",
+                                old.display(),
+                                new.display()
+                            ))
+                            .set_buttons(rfd::MessageButtons::YesNoCancel)
+                            .show();
+                        let choice = match answer {
+                            rfd::MessageDialogResult::Yes => Some(true),
+                            rfd::MessageDialogResult::No => Some(false),
+                            _ => None,
+                        };
+                        Message::MoveAnswer(new, choice, count)
+                    },
+                    |message| message,
+                )
+            }
+            Message::FolderRefused(reason) => {
+                self.choosing_folder = false;
+                self.status = Status::Err(reason);
+                self.maybe_install()
+            }
+            Message::MoveAnswer(_, None, _) => {
+                self.choosing_folder = false;
+                self.maybe_install()
+            }
+            Message::MoveAnswer(new, Some(false), _) => {
+                self.choosing_folder = false;
+                data::set_wall_dir(&new);
+                self.pictures_dir = new;
+                self.folder_problem = None; // a different folder: the next sync says whether it works
+                // Shows the new folder's pictures and downloads Bing's recent ones into it.
+                Task::perform(async { data::scan() }, Message::Scanned)
+            }
+            Message::MoveAnswer(new, Some(true), count) => {
+                self.choosing_folder = false;
+                let old = data::wall_dir();
+                data::set_wall_dir(&new);
+                // Remembered until the move finishes, so a move cut short by a reboot or a crash
+                // is picked up again at the next start.
+                data::set_setting_str("move_from", Some(&old.to_string_lossy()));
+                self.pictures_dir = new.clone();
+                self.folder_problem = None; // a different folder: the next sync says whether it works
+                self.moving = Some((0, count));
+                Task::run(move_stream(old, new), |message| message)
+            }
+            Message::MoveProgress(done, total) => {
+                self.moving = Some((done, total));
+                Task::none()
+            }
+            Message::MoveDone(old, new, old_there, result) => {
+                self.moving = None;
+                // The "move in progress" note goes once the move has run, or once the old folder
+                // has been switched back to. If the old folder vanished, it stays (see below).
+                // (`old_there` was checked by the move's own thread: on a disconnected network
+                // share that check can take many seconds, which the window must not wait for.)
+                if result.is_ok() || old_there {
+                    data::set_setting_str("move_from", None);
+                }
+                if result.is_err() && !old_there {
+                    // The old folder is gone (an unplugged drive): switching back to it would leave
+                    // nothing usable, so keep the new folder and finish the move when it returns.
+                    self.status = Status::Err(format!(
+                        "Some pictures are still in {}, which isn't available. They will be moved when it is.",
+                        old.display()
+                    ));
+                    // New pictures go to the new folder meanwhile; the move held them back.
+                    let sync = if self.syncing { Task::none() } else { self.sync_task() };
+                    let install = self.maybe_install();
+                    return Task::batch([sync, install]);
+                }
+                let report = match result {
+                    Ok(r) if r.moved + r.copied + r.skipped == 0 && r.failed > 0 => {
+                        // Every picture failed: going back is better than an empty new folder.
+                        data::set_wall_dir(&old);
+                        self.pictures_dir = old.clone();
+                        self.folder_problem = None; // a different folder: the next sync says whether it works
+                        self.status = Status::Err(format!(
+                            "None of the pictures could be moved, so the folder was not changed. They are still in {}.",
+                            old.display()
+                        ));
+                        return self.maybe_install();
+                    }
+                    Ok(r) => r,
+                    Err(e) => {
+                        // Nothing was moved (the folder could not be created or read): keep using
+                        // the old folder, as if the change had not been made.
+                        data::set_wall_dir(&old);
+                        self.pictures_dir = old;
+                        self.folder_problem = None; // a different folder: the next sync says whether it works
+                        self.status = Status::Err(format!("Could not move the pictures, so the folder was not changed: {e}"));
+                        return self.maybe_install();
+                    }
+                };
+                let plural = |n: usize| if n == 1 { "" } else { "s" };
+                let mut note = format!("Moved {} picture{}", report.moved, plural(report.moved));
+                if report.skipped > 0 {
+                    note.push_str(&format!(", {} already there", report.skipped));
+                }
+                // A resumed move with nothing left to do has nothing to report.
+                let touched = report.moved + report.copied + report.skipped + report.failed;
+                let notice = if touched == 0 { Task::none() } else { self.notify(note) };
+                // Problems are spelled out where they stay visible (Settings and the status line),
+                // with the old folder's path, since that is where the pictures in question are.
+                let mut problems = Vec::new();
+                if report.failed > 0 {
+                    problems.push(format!(
+                        "{} picture{} could not be moved and {} still in {}",
+                        report.failed,
+                        plural(report.failed),
+                        if report.failed == 1 { "is" } else { "are" },
+                        old.display()
+                    ));
+                }
+                if report.copied > 0 {
+                    problems.push(format!(
+                        "{} picture{} copied, but the original{} could not be deleted from {} (another program may have {} open)",
+                        report.copied,
+                        if report.copied == 1 { " was" } else { "s were" },
+                        plural(report.copied),
+                        old.display(),
+                        if report.copied == 1 { "it" } else { "them" }
+                    ));
+                }
+                if report.details_left > 0 {
+                    problems.push(format!(
+                        "the details (place and photographer) of {} picture{} could not be copied and are still in {}",
+                        report.details_left,
+                        plural(report.details_left),
+                        old.display()
+                    ));
+                }
+                self.status = if problems.is_empty() {
+                    Status::Idle
+                } else {
+                    let mut text = problems.join(". ") + ".";
+                    if let Some(first) = text.get(..1) {
+                        text = first.to_uppercase() + &text[1..];
+                    }
+                    Status::Err(text)
+                };
+                // Windows still points at the old file if the wallpaper was one of the moved
+                // pictures; point it at the same picture in its new place.
+                let reapply = match sys::current_wallpaper() {
+                    Some(cur) if cur.parent().is_some_and(|p| same_folder(p, &old)) => {
+                        match cur.file_name().map(|n| new.join(n)).filter(|p| p.exists()) {
+                            Some(moved) => {
+                                self.applying += 1;
+                                Task::perform(async move { sys::set_wallpaper(&moved) }, |_| Message::Reapplied)
+                            }
+                            None => Task::none(),
+                        }
+                    }
+                    _ => Task::none(),
+                };
+                // Any download held back during the move can happen now.
+                let sync = if self.syncing { Task::none() } else { self.sync_task() };
+                Task::batch([notice, reapply, Task::perform(async { data::scan() }, Message::Reloaded), sync])
+            }
+            Message::ChooseCacheDir => {
+                self.cache_dialog_open = true;
+                let start = self.cache_dir.clone();
+                Task::perform(
+                    async move {
+                        rfd::FileDialog::new()
+                            .set_title("Choose the folder for the thumbnail cache")
+                            .set_directory(&start)
+                            .pick_folder()
+                    },
+                    Message::CacheDirChosen,
+                )
+            }
+            Message::CacheDirChosen(None) => {
+                self.cache_dialog_open = false;
+                self.maybe_install()
+            }
+            Message::CacheDirChosen(Some(new)) => {
+                if same_folder(&data::cache_dir(), &new) {
+                    self.cache_dialog_open = false;
+                    return self.maybe_install();
+                }
+                // Refuse a folder the app cannot write to, rather than switching and failing later.
+                // The test write runs off the UI thread (a network folder can be slow to answer);
+                // the change counts as under way until it reports back.
+                Task::perform(
+                    async move {
+                        let ok = data::check_cache_dir(&new);
+                        (new, ok)
+                    },
+                    |(new, ok)| Message::CacheDirChecked(new, ok),
+                )
+            }
+            Message::CacheDirChecked(new, ok) => {
+                self.cache_dialog_open = false;
+                if let Err(e) = ok {
+                    self.status = Status::Err(format!("Can't use that folder for the cache: {e}"));
+                    return self.maybe_install();
+                }
+                let old = data::cache_dir();
+                data::set_cache_dir(&new);
+                self.cache_dir = new.clone();
+                self.cache_bytes = None;
+                self.status = Status::Idle;
+                // The old copies are not needed any more: everything in the cache can be made again.
+                self.preview = None;
+                let reload = self.selected.map_or_else(Task::none, |i| self.preview_task(i));
+                Task::batch([
+                    Task::perform(async move { data::clear_cache(&old) }, |_| Message::Trimmed),
+                    Task::perform(async move { data::cache_size(&new) }, Message::CacheSized),
+                    reload,
+                ])
+            }
+            Message::ClearCache => {
+                let dir = self.cache_dir.clone();
+                self.preview = None;
+                Task::perform(async move { data::clear_cache(&dir) }, Message::CacheCleared)
+            }
+            Message::CacheCleared(freed) => {
+                self.cache_bytes = Some(0);
+                self.status = Status::Idle;
+                let notice = self.notify(format!("Cleared the cache ({} freed)", human_bytes(freed)));
+                let reload = self.selected.map_or_else(Task::none, |i| self.preview_task(i));
+                Task::batch([notice, reload])
             }
             Message::ToggleAutostart(on) => {
                 if sys::set_autostart(on) {
@@ -663,12 +1323,27 @@ impl App {
                     Some(date) => self.apply_date(&date),
                     None => Task::none(),
                 };
-                Task::batch([load, apply])
+                // If an apply just started the app is still busy, and this does nothing.
+                let install = self.maybe_install();
+                Task::batch([load, apply, install])
             }
             Message::Synced(result) => {
                 self.syncing = false;
                 self.progress = None;
-                self.sync_failed = result.as_ref().map_or(true, |r| r.failed > 0);
+                self.sync_failed = result.as_ref().map_or(true, |r| r.failed > 0 || r.folder.is_some());
+                // The picture folder itself is the problem (not the connection): say so, with the
+                // reason, in the status line (also shown at the top of Settings).
+                let folder = result.as_ref().ok().and_then(|r| r.folder.clone());
+                let old_message = self.folder_problem.as_ref().map(|e| format!("Can't save pictures: {e}"));
+                match &folder {
+                    Some(e) => self.status = Status::Err(format!("Can't save pictures: {e}")),
+                    // Fixed since: drop the old message, but only if nothing else replaced it.
+                    None if matches!((&self.status, &old_message), (Status::Err(s), Some(m)) if s == m) => {
+                        self.status = Status::Idle;
+                    }
+                    None => {}
+                }
+                self.folder_problem = folder;
                 if result.is_ok() {
                     self.last_sync_ok = Some(std::time::SystemTime::now());
                 }
@@ -698,7 +1373,7 @@ impl App {
                     }
                     // Failures show in the header ("Can't reach Bing. Will retry shortly.") and in
                     // the empty-grid message, so they need no extra line here.
-                    _ => Task::none(),
+                    _ => self.maybe_install(),
                 }
             }
             Message::ClearNotice(id) => {
@@ -707,24 +1382,36 @@ impl App {
                 }
                 Task::none()
             }
-            Message::Thumb(generation, key, handle) => {
+            Message::Thumb(generation, key, reply) => {
                 // A reply from before the list last changed must not clear the "in flight" mark
-                // of a newer request for the same picture.
-                if generation == self.generation {
+                // of a newer request for the same picture, nor mark it as failed.
+                let current = generation == self.generation;
+                if current {
                     self.loading.remove(&key);
                 }
-                if let Some(h) = handle {
-                    self.thumbs.insert(key, h);
+                match reply {
+                    ThumbReply::Ready(h) => {
+                        self.thumbs.insert(key, h);
+                    }
+                    ThumbReply::Failed if current => {
+                        self.failed_thumbs.insert(key);
+                    }
+                    _ => {}
                 }
                 // Drops anything that finished after the user had already scrolled away.
                 self.ensure_thumbs(true)
             }
-            Message::PreviewReady(key, path) => {
-                // `None` means the job was skipped for a newer one; never let it clear a good preview.
-                if let Some(p) = path
-                    && self.selected_key().as_deref() == Some(key.as_str())
-                {
-                    self.preview = Some((key, image::Handle::from_path(p)));
+            Message::PreviewReady(key, reply) => {
+                if self.selected_key().as_deref() == Some(key.as_str()) {
+                    match reply {
+                        PreviewReply::Ready(p) => {
+                            self.preview_failed = None;
+                            self.preview = Some((key, image::Handle::from_bytes(p)));
+                        }
+                        PreviewReply::Failed => self.preview_failed = Some(key),
+                        // Replaced by a newer request: never let it clear a good preview.
+                        PreviewReply::Skipped => {}
+                    }
                 }
                 Task::none()
             }
@@ -738,14 +1425,16 @@ impl App {
                 None => Task::none(),
             },
             Message::WallpaperSet(result) => {
+                self.applying = self.applying.saturating_sub(1);
                 self.status = match result {
                     Ok(date) => {
                         self.current = self.all.iter().find(|e| e.date == date).cloned();
+                        self.note_applied();
                         Status::Ok(format!("Wallpaper set to {}", pretty_date(&date, true)))
                     }
                     Err(e) => Status::Err(e),
                 };
-                Task::none()
+                self.maybe_install()
             }
             Message::Wheel(delta) => {
                 // Spinning the wheel quickly accelerates, so a long history stays easy to cross.
@@ -819,7 +1508,15 @@ impl App {
             Message::CloseRequested(id) => {
                 // Keep running in the tray; drop the big preview texture while hidden.
                 self.preview = None;
-                window::set_mode(id, window::Mode::Hidden).chain(Task::perform(
+                self.visible = false;
+                // A downloaded update waits for this moment: install it while nobody is looking, as
+                // soon as the app is idle. If it has to wait, the memory trim below still happens.
+                let install = if matches!(self.update, UpdateState::Ready(..)) {
+                    Task::done(Message::MaybeInstall)
+                } else {
+                    Task::none()
+                };
+                window::set_mode(id, window::Mode::Hidden).chain(install).chain(Task::perform(
                     async {
                         std::thread::sleep(std::time::Duration::from_millis(400));
                         sys::trim_memory();
@@ -843,7 +1540,12 @@ impl App {
 
 
     fn view(&self) -> Element<'_, Message> {
-        row![self.sidebar(), self.detail()].into()
+        let base = Color::from_rgb8(0x14, 0x16, 0x1b); // the theme background
+        let pane_bg = Color { r: base.r + (self.detail_epoch % 2) as f32 / 255.0, ..base };
+        let detail = container(self.detail()).width(Length::Fill).height(Length::Fill).style(move |_: &Theme| {
+            container::Style { background: Some(Background::Color(pane_bg)), ..Default::default() }
+        });
+        row![self.sidebar(), detail].into()
     }
 
     /// Height of the scrolling grid viewport (everything below the header and hero card).
@@ -870,20 +1572,59 @@ impl App {
     fn sidebar(&self) -> Element<'_, Message> {
         // While pictures are downloading the subtitle becomes a progress line, with a thin bar below.
         let downloading = self.progress.as_ref().filter(|p| p.total > 0);
+        let ready_version = match &self.update {
+            UpdateState::Ready(v, _) => Some(v.clone()),
+            _ => None,
+        };
+        let update_button: Element<'_, Message> = if ready_version.is_some() {
+            button(text("Update").size(13).color(Color::WHITE))
+                .padding([6, 12])
+                .style(button::primary)
+                .on_press_maybe((!self.busy()).then_some(Message::InstallUpdate))
+                .into()
+        } else {
+            space().width(0).into()
+        };
         let subtitle = match downloading {
+            _ if self.moving.is_some() => {
+                let (done, total) = self.moving.unwrap_or_default();
+                if total == 0 {
+                    "Finishing an interrupted move...".to_string()
+                } else {
+                    format!("Moving pictures {done} of {total}")
+                }
+            }
             Some(p) => format!(
-                "Downloading {} of {}  ({:.0}%)",
+                "Downloading {} of {}  ({:.0}%){}",
                 (p.done + 1).min(p.total),
                 p.total,
-                p.fraction() * 100.0
+                p.fraction() * 100.0,
+                if ready_version.is_some() { ", then update" } else { "" }
             ),
+            None if ready_version.is_some() => {
+                let v = ready_version.clone().unwrap_or_default();
+                if self.moving.is_some() {
+                    format!("Version {v} will install when the move finishes")
+                } else if self.syncing {
+                    format!("Version {v} will install when the download finishes")
+                } else if self.busy() {
+                    format!("Version {v} will install in a moment")
+                } else {
+                    format!("Version {v} is ready to install")
+                }
+            }
             None if self.notice.is_some() => self.notice.clone().unwrap_or_default(),
+            None if self.folder_problem.is_some() => "Can't save to the picture folder.".to_string(),
             None if self.sync_failed => "Can't reach Bing. Will retry shortly.".to_string(),
             None if self.entries.len() == self.all.len() => format!("{} images", self.all.len()),
             None => format!("{} of {} images", self.entries.len(), self.all.len()),
         };
         // The slot is always reserved, so the header does not jump when a download starts.
         let bar: Element<'_, Message> = match downloading {
+            _ if self.moving.is_some() => {
+                let (done, total) = self.moving.unwrap_or_default();
+                progress_bar(0.0..=1.0, done as f32 / total.max(1) as f32).girth(4).style(progress_bar::primary).into()
+            }
             Some(p) => progress_bar(0.0..=1.0, p.fraction()).girth(4).style(progress_bar::primary).into(),
             None => container(space()).height(4).into(),
         };
@@ -891,10 +1632,22 @@ impl App {
             row![
                 column![text("Better Bing Wallpaper").size(22), text(subtitle).size(13).color(muted())].spacing(2),
                 space().width(Length::Fill),
-                button(text(if self.syncing { "Syncing..." } else { "Refresh" }).size(13))
-                    .padding([6, 12])
-                    .style(button::secondary)
-                    .on_press_maybe((!self.syncing).then_some(Message::Refresh)),
+                // When an update is ready, its button takes the place of Refresh so the title keeps
+                // its room; the line under the title names the version.
+                if ready_version.is_some() {
+                    update_button
+                } else {
+                    button(text(if self.syncing { "Syncing..." } else { "Refresh" }).size(13))
+                        .padding([6, 10])
+                        .style(button::secondary)
+                        .on_press_maybe((!self.syncing).then_some(Message::Refresh))
+                        .into()
+                },
+                space().width(8),
+                button(text("Settings").size(13))
+                    .padding([6, 10])
+                    .style(if self.settings_open { button::primary } else { button::secondary })
+                    .on_press(if self.settings_open { Message::CloseSettings } else { Message::OpenSettings }),
             ]
             .align_y(Alignment::Center),
             bar,
@@ -903,15 +1656,21 @@ impl App {
 
         let body: Element<'_, Message> = if self.entries.is_empty() {
             let msg = if self.all.is_empty() && self.syncing {
-                "Downloading Bing's recent pictures..."
+                "Downloading Bing's recent pictures...".to_string()
+            } else if self.all.is_empty() && self.folder_problem.is_some() {
+                format!(
+                    "Can't save pictures in {}.\nCheck that the drive is connected and the folder can be written to,\nor choose another folder in Settings.",
+                    self.pictures_dir.display()
+                )
             } else if self.all.is_empty() && self.sync_failed {
-                "Can't reach Bing. Check your internet connection.\nThe app will try again every few minutes."
+                "Can't reach Bing. Check your internet connection.\nThe app will try again every few minutes.".to_string()
             } else if self.all.is_empty() {
-                "No pictures yet. Use Refresh to download Bing's recent images."
+                "No pictures yet. Use Refresh to download Bing's recent images.".to_string()
             } else {
-                "No pictures match these filters"
+                "No pictures match these filters".to_string()
             };
-            container(text(msg).size(14).color(muted()))
+            container(text(msg).size(14).color(muted()).align_x(Alignment::Center))
+                .padding([0, 12])
                 .center(Length::Fill)
                 .into()
         } else {
@@ -1125,9 +1884,14 @@ impl App {
                 .height(Length::Fixed(ih))
                 .content_fit(ContentFit::Contain)
                 .into(),
-            None => container(space())
-                .width(Length::Fixed(iw))
-                .height(Length::Fixed(ih))
+            None => container(if self.failed_thumbs.contains(&entry.key()) {
+                // A missing or damaged file: say so instead of waiting forever.
+                Element::from(text("Can't open").size(11).color(muted()))
+            } else {
+                Element::from(space())
+            })
+                .center_x(Length::Fixed(iw))
+                .center_y(Length::Fixed(ih))
                 .style(|_: &Theme| container::Style {
                     background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.06))),
                     border: Border { radius: 6.0.into(), ..Default::default() },
@@ -1179,11 +1943,139 @@ impl App {
             .into()
     }
 
+    /// The Settings page, shown in the right-hand pane.
+    fn settings_view(&self) -> Element<'_, Message> {
+        let heading = |s: &'static str| text(s).size(11).color(muted());
+        let small = |s: String| text(s).size(12).color(muted());
+        let secondary = |label: &'static str, msg: Option<Message>| {
+            button(text(label).size(13)).padding([6, 12]).style(button::secondary).on_press_maybe(msg)
+        };
+        let busy = self.moving.is_some() || self.syncing;
+
+        let pictures = column![
+            heading("PICTURE FOLDER"),
+            row![
+                text(self.pictures_dir.display().to_string()).size(14).width(Length::Fill),
+                secondary("Change...", (!busy).then_some(Message::ChoosePicturesDir)),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+            small(match self.moving {
+                Some((_, 0)) => "Finishing an interrupted move...".to_string(),
+                Some((done, total)) => format!("Moving pictures: {done} of {total}"),
+                None if self.syncing => "Wait for the download to finish before changing the folder.".to_string(),
+                None => format!(
+                    "{} pictures. When you change the folder you can move them there or leave them where they are.",
+                    self.all.len()
+                ),
+            }),
+        ]
+        .spacing(6);
+
+        let cache = column![
+            heading("THUMBNAIL CACHE"),
+            row![
+                text(self.cache_dir.display().to_string()).size(14).width(Length::Fill),
+                secondary("Change...", Some(Message::ChooseCacheDir)),
+                secondary("Clear cache", Some(Message::ClearCache)),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+            small(match self.cache_bytes {
+                Some(bytes) => format!(
+                    "{} used. Thumbnails and previews are made again when needed. Only the app's own files here are ever deleted.",
+                    human_bytes(bytes)
+                ),
+                None => "Measuring...".to_string(),
+            }),
+        ]
+        .spacing(6);
+
+        let switch = |label: &'static str, about: String, on: bool, msg: fn(bool) -> Message| {
+            row![
+                column![text(label).size(14), small(about)].spacing(2).width(Length::Fill),
+                toggler(on).size(18).on_toggle(msg),
+            ]
+            .spacing(16)
+            .align_y(Alignment::Center)
+        };
+        let auto_update_about = if update::can_self_update() {
+            "Checks GitHub once a day for a newer version and installs it if its SHA-256 matches the one GitHub publishes.".to_string()
+        } else {
+            "This is a developer build inside a Cargo target folder, so it never replaces itself.".to_string()
+        };
+        let switches = column![
+            switch(
+                "Start with Windows",
+                "Starts hidden in the tray when you sign in, so each day's picture is downloaded and applied.".to_string(),
+                self.autostart,
+                Message::ToggleAutostart,
+            ),
+            switch("Auto-update", auto_update_about, self.auto_update, Message::ToggleAutoUpdate),
+            switch(
+                "GPU rendering",
+                "Smoother scrolling, but more memory while the window is open. Restarts the app.".to_string(),
+                self.gpu,
+                Message::ToggleGpu,
+            ),
+        ]
+        .spacing(16);
+
+        let done = button(text("Done").size(14).color(Color::WHITE))
+            .padding([8, 18])
+            .style(button::primary)
+            .on_press(Message::CloseSettings);
+
+        scrollable(
+            column![
+                row![text("Settings").size(26), space().width(Length::Fill), done].align_y(Alignment::Center),
+                // Errors from the actions on this page (a refused folder, a failed move) show here,
+                // since the usual status line is hidden while Settings is open.
+                match &self.status {
+                    Status::Err(e) => Element::from(text(e.clone()).size(13).color(Color::from_rgb8(0xf8, 0x71, 0x71))),
+                    _ => Element::from(space().height(0)),
+                },
+                pictures,
+                cache,
+                switches,
+                small(format!("Better Bing Wallpaper {}", update::current_version())),
+            ]
+            .spacing(28)
+            .padding(32)
+            .width(Length::Fill),
+        )
+        .height(Length::Fill)
+        .into()
+    }
+
+    /// Shows a short message in the sidebar header for a few seconds.
+    fn notify(&mut self, message: String) -> Task<Message> {
+        self.notice_seq += 1;
+        let id = self.notice_seq;
+        self.notice = Some(message);
+        Task::perform(
+            async {
+                std::thread::sleep(std::time::Duration::from_secs(6));
+            },
+            move |_| Message::ClearNotice(id),
+        )
+    }
+
     fn detail(&self) -> Element<'_, Message> {
+        if self.settings_open {
+            return self.settings_view();
+        }
         let Some(entry) = self.selected.and_then(|i| self.entries.get(i)) else {
-            return container(text("Select a picture").size(16).color(muted()))
-                .center(Length::Fill)
-                .into();
+            // Settings stay reachable even before there is any picture to show.
+            return container(
+                column![
+                    text("Select a picture").size(16).color(muted()),
+                ]
+                .spacing(16)
+                .align_x(Alignment::Center),
+            )
+            .center(Length::Fill)
+            .into();
         };
 
         // Large preview (falls back to the thumbnail while the preview is being generated).
@@ -1202,17 +2094,32 @@ impl App {
             )
             .center(Length::Fill)
             .into(),
+            None if self.preview_failed.as_deref() == Some(key.as_str()) || self.failed_thumbs.contains(&key) => {
+                container(
+                    column![
+                        text("Can't open this picture").size(16).color(muted()),
+                        text(entry.path.display().to_string()).size(12).color(muted()),
+                    ]
+                    .spacing(6)
+                    .align_x(Alignment::Center),
+                )
+                .center(Length::Fill)
+                .into()
+            }
             None => container(text("Loading...").color(muted())).center(Length::Fill).into(),
         };
 
         let info: Element<'_, Message> = match &entry.meta {
             Some(m) => {
+                // Fixed shares of the width, so a long place name wraps inside its own column
+                // instead of pushing the photographer off the edge (and the photographer column
+                // stays in the same spot from one picture to the next).
                 let mut fields = row![].spacing(40);
                 if !m.place.is_empty() {
-                    fields = fields.push(field("LOCATION", &m.place));
+                    fields = fields.push(field("LOCATION", &m.place, 3));
                 }
                 if !m.credit.is_empty() {
-                    fields = fields.push(field("PHOTOGRAPHER", &m.credit));
+                    fields = fields.push(field("PHOTOGRAPHER", &m.credit, 2));
                 }
                 column![text(m.title.clone()).size(26), fields]
                     .spacing(14)
@@ -1223,8 +2130,8 @@ impl App {
                 text(if self.syncing {
                     "Looking up details..."
                 } else {
-                    "No location or photographer on record. Bing only publishes about two weeks of history; \
-                     images downloaded by the updated script keep their details."
+                    "No location or photographer on record. Bing only keeps the last 15 days, so the details \
+                     of older pictures can no longer be looked up."
                 })
                 .size(13)
                 .color(muted()),
@@ -1255,29 +2162,7 @@ impl App {
         .style(if is_current { button::secondary } else { button::primary })
         .on_press_maybe((!is_current).then_some(Message::SetWallpaper));
 
-        let tip = |s: &'static str| {
-            container(text(s).size(12)).padding(8).max_width(260).style(container::rounded_box)
-        };
-        let toggles = row![
-            tooltip(
-                toggler(self.autostart)
-                    .label("Start with Windows")
-                    .text_size(12)
-                    .size(16)
-                    .spacing(6)
-                    .on_toggle(Message::ToggleAutostart),
-                tip("Starts the app hidden in the tray when you sign in, so each day's picture is downloaded and applied automatically."),
-                tooltip::Position::Top,
-            ),
-            tooltip(
-                toggler(self.gpu).label("GPU").text_size(12).size(16).spacing(6).on_toggle(Message::ToggleGpu),
-                tip("GPU rendering: smoother scrolling, but uses more memory while the window is open. Restarts the app."),
-                tooltip::Position::Top,
-            ),
-        ]
-        .spacing(16)
-        .align_y(Alignment::Center);
-        let footer = row![status, space().width(Length::Fill), toggles].align_y(Alignment::Center);
+        let footer = status;
 
         column![
             preview,
@@ -1293,12 +2178,13 @@ impl App {
     }
 }
 
-fn field<'a>(label: &'a str, value: &str) -> Element<'a, Message> {
+fn field<'a>(label: &'a str, value: &str, share: u16) -> Element<'a, Message> {
     column![
         text(label).size(11).color(muted()),
         text(value.to_string()).size(16),
     ]
     .spacing(4)
+    .width(Length::FillPortion(share))
     .into()
 }
 
@@ -1346,94 +2232,6 @@ fn matches_query(e: &Entry, words: &[&str]) -> bool {
 fn date_parts(date: &str) -> (&str, u32, u32) {
     (&date[..4], date[5..7].parse().unwrap_or(0), date[8..10].parse().unwrap_or(0))
 }
-
-#[cfg(test)]
-mod bench {
-    use super::*;
-    use std::time::Instant;
-
-    fn library(n: usize) -> Vec<Entry> {
-        let places = ["Isle of Skye, Scotland", "Queen Maud Land, Antarctica", "Bryce Canyon National Park, Utah", "Old town and Vltava River, Prague, Czechia", "Lake Powell, Utah"];
-        let credits = ["Matt Anderson Photography/Getty Images", "Stefan Christmann/Nature Picture Library", "Jeff Foott/Minden", "Roberto Moiola/Sysaworld/Getty Images"];
-        (0..n)
-            .map(|i| {
-                let day = chrono_like(i);
-                Entry {
-                    date: day,
-                    path: PathBuf::from(format!("bing_{i}.jpg")),
-                    meta: Some(data::Meta {
-                        title: format!("A fairly typical Bing headline number {i}"),
-                        place: places[i % places.len()].to_string(),
-                        credit: credits[i % credits.len()].to_string(),
-                    }),
-                    len: 3_600_000 + i as u64,
-                }
-            })
-            .collect()
-    }
-
-    /// i-th day counting backwards from 2026-12-02, without a date library.
-    fn chrono_like(i: usize) -> String {
-        let (mut y, mut m, mut d) = (2026i32, 12u32, 2u32);
-        for _ in 0..i {
-            if d > 1 {
-                d -= 1;
-            } else {
-                if m == 1 {
-                    m = 12;
-                    y -= 1;
-                } else {
-                    m -= 1;
-                }
-                d = 28; // good enough for a benchmark
-            }
-        }
-        format!("{y:04}-{m:02}-{d:02}")
-    }
-
-    /// `cargo test --release bench_search -- --ignored --nocapture`
-    #[test]
-    #[ignore]
-    fn bench_search() {
-        for n in [3_650usize, 36_500] {
-            let (mut app, _task) = App::new();
-            app.all = library(n);
-            let _ = app.refilter(None, true);
-            println!("--- {n} pictures ---");
-            for (label, query, year, month, day) in [
-                ("search 'scotland' (20% match)", "scotland", None, None, None),
-                ("search 'a' (matches nearly all)", "a", None, None, None),
-                ("search 'zzzz' (no match)", "zzzz", None, None, None),
-                ("search 'getty images utah' (3 words)", "getty images utah", None, None, None),
-                ("no search, year = 2020", "", Some("2020".to_string()), None, None),
-                ("no search, day = 15", "", None, None, Some(15u32)),
-            ] {
-                app.query = query.to_string();
-                app.year = year;
-                app.month = month;
-                app.day = day;
-                let mut times = Vec::new();
-                for _ in 0..15 {
-                    let t = Instant::now();
-                    let _ = app.refilter(None, true);
-                    times.push(t.elapsed().as_secs_f64() * 1000.0);
-                }
-                times.sort_by(|a, b| a.partial_cmp(b).unwrap());
-                println!("{label:<40} -> {:>6} shown, median {:>7.2} ms", app.entries.len(), times[times.len() / 2]);
-            }
-            app.query.clear();
-            app.year = None;
-            app.month = None;
-            app.day = None;
-            let t = Instant::now();
-            for _ in 0..15 {
-                app.rebuild_options();
-            }
-            println!("{:<40} -> median {:>7.2} ms", "(of which: rebuild_options only)", t.elapsed().as_secs_f64() * 1000.0 / 15.0);
-        }
-    }
-}
-
 /// Cuts `s` to at most `max` characters, ending in "..." when it had to be shortened.
 fn ellipsize(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
@@ -1459,4 +2257,35 @@ fn sync_stream() -> impl iced::futures::Stream<Item = Message> {
             let _ = out.send(message).await;
         }
     })
+}
+
+/// Moves the pictures on their own thread, streaming `MoveProgress` and then `MoveDone`.
+fn move_stream(from: PathBuf, to: PathBuf) -> impl iced::futures::Stream<Item = Message> {
+    iced::stream::channel(32, |mut out: iced::futures::channel::mpsc::Sender<Message>| async move {
+        let (tx, mut rx) = iced::futures::channel::mpsc::unbounded::<Message>();
+        std::thread::spawn(move || {
+            let result = data::move_pictures(&from, &to, &|done, total| {
+                let _ = tx.unbounded_send(Message::MoveProgress(done, total));
+            });
+            let old_there = from.is_dir();
+            let _ = tx.unbounded_send(Message::MoveDone(from, to, old_there, result));
+        });
+        while let Some(message) = rx.next().await {
+            let _ = out.send(message).await;
+        }
+    })
+}
+
+/// True when two paths name the same folder (Windows paths ignore case).
+fn same_folder(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let norm = |p: &std::path::Path| p.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
+    norm(a) == norm(b)
+}
+
+fn human_bytes(bytes: u64) -> String {
+    match bytes {
+        b if b >= 1 << 30 => format!("{:.1} GB", b as f64 / (1u64 << 30) as f64),
+        b if b >= 1 << 20 => format!("{:.1} MB", b as f64 / (1u64 << 20) as f64),
+        b => format!("{} KB", b / 1024),
+    }
 }
