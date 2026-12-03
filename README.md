@@ -14,6 +14,10 @@ The orange card and the orange border in the grid mark the current wallpaper. Th
 
 Searching for "utah". The year, month and day lists work the same way.
 
+![The Favourites tab with four favourited pictures, the Export ZIP button, and the export message at the bottom of the sidebar](docs/screenshots/favourites.png)
+
+The Favourites tab shows your saved pictures and lets you export them to a ZIP file.
+
 ![First start on an empty folder, with a bar showing 11 of 15 pictures downloaded](docs/screenshots/downloading.png)
 
 First start with no pictures yet. The bar under the title shows the download.
@@ -136,4 +140,4 @@ New to the code? The [codebase guide](https://claude.ai/artifact/9fMvcxNedHFzYuj
 
 ## Pictures
 
-The pictures belong to their photographers and to Microsoft. This repository holds the app's source and three screenshots that show a few reduced-size pictures from Bing's home page. The app itself only saves what Bing publishes there, to your own computer.
+The pictures belong to their photographers and to Microsoft. This repository holds the app's source and four screenshots that show a few reduced-size pictures from Bing's home page. The app itself only saves what Bing publishes there, to your own computer.
