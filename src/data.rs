@@ -870,12 +870,8 @@ pub fn setting_str(key: &str) -> Option<String> {
 
 /// Stores (or with `None`, removes) a text setting, keeping the other lines as they are.
 pub fn set_setting_str(key: &str, value: Option<&str>) {
-    use std::io::Write;
     let _guard = settings_lock();
     let path = settings_path();
-    if let Some(dir) = path.parent() {
-        let _ = fs::create_dir_all(dir);
-    }
     let mut lines: Vec<String> = fs::read_to_string(&path)
         .unwrap_or_default()
         .lines()
@@ -886,27 +882,150 @@ pub fn set_setting_str(key: &str, value: Option<&str>) {
         lines.push(format!("{key}={v}"));
     }
     let text = lines.join("\n") + "\n";
-    // Write a temp file, flush it to disk, then rename it over the old one. A crash or power cut
-    // leaves either the old file or the new one, never a half-written one (which would silently
-    // reset the picture folder and every other setting to the defaults).
-    let tmp = path.with_extension(format!("txt.{}.tmp", std::process::id()));
+    let _ = write_atomic(&path, &text);
+}
+
+fn temp_sibling(path: &Path, suffix: &str) -> PathBuf {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    path.with_file_name(format!("{name}.{}.{suffix}", std::process::id()))
+}
+
+fn rename_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut last = None;
+    for i in 0..5 {
+        if i > 0 {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("rename failed")))
+}
+
+// Write a temp file, flush it to disk, then rename it over the old one. A crash or power cut
+// leaves either the old file or the new one, never a half-written one (which would silently
+// reset the picture folder and every other setting to the defaults).
+fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(dir) = path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    let tmp = temp_sibling(path, "tmp");
     let written = (|| {
         let mut f = fs::File::create(&tmp)?;
         f.write_all(text.as_bytes())?;
         f.sync_all()
     })();
-    let renamed = written.is_ok()
-        && (0..5).any(|i| {
-            if i > 0 {
-                std::thread::sleep(Duration::from_millis(50));
+    if written.is_ok() && rename_retry(&tmp, path).is_ok() {
+        return Ok(());
+    }
+    // The file is held open elsewhere (an editor, a scanner): better a plain write than a lost
+    // setting.
+    let _ = fs::remove_file(&tmp);
+    fs::write(path, text)
+}
+
+// ---- Favourites -------------------------------------------------------------------------------
+
+fn favourites_path() -> PathBuf {
+    app_data_dir().join("favourites.txt")
+}
+
+static FAVOURITES_LOCK: Mutex<()> = Mutex::new(());
+
+fn favourites_lock() -> std::sync::MutexGuard<'static, ()> {
+    FAVOURITES_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Loads persisted favourite picture dates (`YYYY-MM-DD`) from `%LOCALAPPDATA%\bing-wall\favourites.txt`.
+pub fn load_favourites() -> std::collections::HashSet<String> {
+    let _guard = favourites_lock();
+    let Ok(text) = fs::read_to_string(favourites_path()) else {
+        return std::collections::HashSet::new();
+    };
+    text.lines()
+        .map(str::trim)
+        .filter(|s| is_date(s))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Persists favourite picture dates (`YYYY-MM-DD`) atomically to `%LOCALAPPDATA%\bing-wall\favourites.txt`.
+pub fn save_favourites(favs: &std::collections::HashSet<String>) -> Result<(), String> {
+    let _guard = favourites_lock();
+    let mut dates: Vec<&str> = favs.iter().map(String::as_str).filter(|s| is_date(s)).collect();
+    dates.sort_unstable();
+    let text = if dates.is_empty() { String::new() } else { dates.join("\n") + "\n" };
+    write_atomic(&favourites_path(), &text).map_err(|e| e.to_string())
+}
+
+#[derive(Clone, Debug)]
+pub struct ExportReport {
+    pub exported: usize,
+    pub missing: usize,
+    pub dest: PathBuf,
+}
+
+/// Writes `files` into a ZIP archive at `dest` (Stored compression) via a temp file and rename.
+pub fn export_favourites_zip(files: &[PathBuf], dest: &Path) -> Result<ExportReport, String> {
+    if files.is_empty() {
+        return Err("No favourite pictures to export.".into());
+    }
+    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = temp_sibling(dest, "part");
+
+    let res = (|| -> Result<(usize, usize), String> {
+        let f = fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        let mut zw = zip::ZipWriter::new(std::io::BufWriter::new(f));
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        let mut seen = std::collections::HashSet::new();
+        let (mut exported, mut missing) = (0usize, 0usize);
+
+        for src in files {
+            let Some(name) = src.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
+                continue;
+            };
+            if !seen.insert(name.clone()) {
+                continue;
             }
-            fs::rename(&tmp, &path).is_ok()
-        });
-    if !renamed {
-        // The file is held open elsewhere (an editor, a scanner): better a plain write than a
-        // lost setting.
-        let _ = fs::remove_file(&tmp);
-        let _ = fs::write(&path, text);
+            let mut input = match fs::File::open(src) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    missing += 1;
+                    continue;
+                }
+                Err(e) => return Err(format!("{name}: {e}")),
+            };
+            zw.start_file(&name, opts).map_err(|e| e.to_string())?;
+            std::io::copy(&mut input, &mut zw).map_err(|e| format!("{name}: {e}"))?;
+            exported += 1;
+        }
+        if exported == 0 {
+            drop(zw);
+            return Err("None of the favourite picture files were found on disk.".into());
+        }
+        let buf = zw.finish().map_err(|e| e.to_string())?;
+        let file = buf.into_inner().map_err(|e| e.into_error().to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        Ok((exported, missing))
+    })();
+
+    match res {
+        Ok((exported, missing)) => {
+            if let Err(e) = rename_retry(&tmp, dest) {
+                let _ = fs::remove_file(&tmp);
+                return Err(e.to_string());
+            }
+            Ok(ExportReport { exported, missing, dest: dest.to_path_buf() })
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(e)
+        }
     }
 }
 

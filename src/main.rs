@@ -4,7 +4,10 @@ mod data;
 mod sys;
 mod update;
 
-use std::{collections::HashMap, path::PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+};
 
 use data::{Entry, Kind, pretty_date};
 use iced::{
@@ -29,10 +32,12 @@ const SIDEBAR_WIDTH: f32 = 440.0;
 // build only the visible rows.
 const ORANGE: Color = Color::from_rgb(0.976, 0.451, 0.086);
 const HEADER_H: f32 = 72.0;
+const TAB_H: f32 = 38.0;
+const EXPORT_BAR_H: f32 = 62.0;
 const HERO_H: f32 = 112.0;
 const HERO_GAP: f32 = 12.0;
 const FILTER_H: f32 = 96.0;
-const SIDEBAR_TOP: f32 = HEADER_H + FILTER_H + HERO_H + HERO_GAP;
+const SIDEBAR_TOP: f32 = HEADER_H + TAB_H + FILTER_H + HERO_H + HERO_GAP;
 const CELL_W: f32 = 127.0;
 const CELL_H: f32 = 98.0;
 const GAP: f32 = 10.0;
@@ -157,6 +162,19 @@ enum Message {
     Frame,
     AutoSync,
     Resized(Size),
+    SwitchTab(Tab),
+    ToggleFavourite(String),
+    ExportFavourites,
+    ExportPathChosen(Option<PathBuf>),
+    ExportDone(Result<data::ExportReport, String>),
+    ClearExportStatus(u64),
+    DismissExportStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    All,
+    Favourites,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -280,10 +298,19 @@ struct App {
     scroll_target: f32,
     animating: bool,
     last_frame: Option<std::time::Instant>,
+    win_w: f32,
     win_h: f32,
     gpu: bool,
     win: Option<window::Id>,
     _tray: Option<TrayIcon>,
+    tab: Tab,
+    favourites: HashSet<String>,
+    export_dialog_open: bool,
+    exporting: bool,
+    export_status: Option<(bool, String)>,
+    export_seq: u64,
+    heart_empty: image::Handle,
+    heart_filled: image::Handle,
 }
 
 fn build_tray() -> Option<TrayIcon> {
@@ -393,10 +420,19 @@ impl App {
             scroll_target: 0.0,
             animating: false,
             last_frame: None,
+            win_w: 1180.0,
             win_h: 720.0,
             gpu: data::load_gpu(),
             win: None,
             _tray: build_tray(),
+            tab: Tab::All,
+            favourites: data::load_favourites(),
+            export_dialog_open: false,
+            exporting: false,
+            export_status: None,
+            export_seq: 0,
+            heart_empty: image::Handle::from_rgba(48, 48, sys::heart_rgba(48, false)),
+            heart_filled: image::Handle::from_rgba(48, 48, sys::heart_rgba(48, true)),
         };
         // A move cut short last time (reboot, crash, forced exit) is finished now. It only moves
         // what is still in the old folder and never overwrites, so running it again is safe.
@@ -493,6 +529,23 @@ impl App {
         self.current.as_ref().is_some_and(|c| c.date == e.date && c.len == e.len)
     }
 
+    fn is_favourite(&self, e: &Entry) -> bool {
+        self.favourites.contains(&e.date)
+    }
+
+    fn fav_count(&self) -> usize {
+        self.all.iter().filter(|e| self.is_favourite(e)).count()
+    }
+
+    fn heart_button(&self, date: String, fav: bool, size: f32) -> Element<'_, Message> {
+        let handle = if fav { self.heart_filled.clone() } else { self.heart_empty.clone() };
+        button(image(handle).width(Length::Fixed(size)).height(Length::Fixed(size)))
+            .padding(0)
+            .on_press(Message::ToggleFavourite(date))
+            .style(|_: &Theme, _| button::Style::default())
+            .into()
+    }
+
     /// Replaces the full list (after a scan or sync). Thumbnails already loaded are kept (no
     /// flicker); only new pictures get a thumbnail job.
     fn load(&mut self, entries: Vec<Entry>, keep_date: Option<String>) -> Task<Message> {
@@ -507,7 +560,7 @@ impl App {
     fn rebuild_options(&mut self) {
         use std::collections::BTreeSet;
         let (mut years, mut months, mut days) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
-        for e in &self.all {
+        for e in self.all.iter().filter(|e| self.tab == Tab::All || self.is_favourite(e)) {
             let (y, m, d) = date_parts(&e.date);
             let ok_y = self.year.as_deref().is_none_or(|s| s == y);
             let ok_m = self.month.is_none_or(|s| s == m);
@@ -547,6 +600,7 @@ impl App {
         self.entries = self
             .all
             .iter()
+            .filter(|e| self.tab == Tab::All || self.is_favourite(e))
             .filter(|e| {
                 let (y, m, d) = date_parts(&e.date);
                 self.year.as_deref().is_none_or(|s| s == y)
@@ -570,9 +624,7 @@ impl App {
             self.animating = false;
             self.last_frame = None;
         }
-        let max = self.max_scroll();
-        self.scroll = self.scroll.clamp(0.0, max);
-        self.scroll_target = self.scroll_target.clamp(0.0, max);
+        self.clamp_scroll();
 
         // Queued jobs carry row numbers from the old list; start over so they are re-ranked.
         data::clear_queue();
@@ -674,6 +726,12 @@ impl App {
         Task::none()
     }
 
+    fn clamp_scroll(&mut self) {
+        let max = self.max_scroll();
+        self.scroll = self.scroll.clamp(0.0, max);
+        self.scroll_target = self.scroll_target.clamp(0.0, max);
+    }
+
     /// Asks GitHub whether a newer version exists (at most once a day; retried sooner if the
     /// check itself failed). Does nothing when updates are off or this is a developer build.
     fn update_check_task(&mut self) -> Task<Message> {
@@ -688,7 +746,13 @@ impl App {
     /// Busy means: downloading, moving pictures, changing the wallpaper, or a folder picker open.
     /// An update never installs (and exits) in the middle of any of these.
     fn busy(&self) -> bool {
-        self.syncing || self.moving.is_some() || self.applying > 0 || self.choosing_folder || self.cache_dialog_open
+        self.syncing
+            || self.moving.is_some()
+            || self.applying > 0
+            || self.choosing_folder
+            || self.cache_dialog_open
+            || self.export_dialog_open
+            || self.exporting
     }
 
     /// Installs a downloaded update if the window is closed and the app is idle. Called whenever
@@ -861,6 +925,8 @@ impl App {
                 | Message::ToggleAutostart(_)
                 | Message::ToggleAutoUpdate(_)
                 | Message::CacheDirChecked(..)
+                | Message::SwitchTab(_)
+                | Message::ToggleFavourite(_)
         );
         let status_before = self.status.clone();
         let task = self.update_inner(message);
@@ -903,16 +969,19 @@ impl App {
             }
             Message::SelectCurrent => {
                 let Some(date) = self.current.as_ref().map(|c| c.date.clone()) else { return Task::none() };
-                // The wallpaper may be hidden by the filters; if so, clear them first.
+                // The wallpaper may be hidden by the filters or the Favourites tab; if so, show All
+                // and clear filters first.
                 let task = if self.entries.iter().any(|e| e.date == date) {
                     self.selected = self.entries.iter().position(|e| e.date == date);
                     self.status = Status::Idle;
                     self.selected.map_or_else(Task::none, |i| self.preview_task(i))
                 } else {
+                    self.tab = Tab::All;
                     self.query.clear();
                     self.year = None;
                     self.month = None;
                     self.day = None;
+                    self.status = Status::Idle;
                     self.refilter(Some(date), true)
                 };
                 if let Some(i) = self.selected {
@@ -1041,6 +1110,9 @@ impl App {
                 Task::none()
             }
             Message::ChoosePicturesDir => {
+                if self.exporting || self.export_dialog_open {
+                    return Task::none();
+                }
                 // No sync may start until the choice is made (see `sync_task`).
                 self.choosing_folder = true;
                 self.status = Status::Idle;
@@ -1493,10 +1565,9 @@ impl App {
                 }
             }
             Message::Resized(size) => {
+                self.win_w = size.width;
                 self.win_h = size.height;
-                let max = self.max_scroll();
-                self.scroll = self.scroll.clamp(0.0, max);
-                self.scroll_target = self.scroll_target.clamp(0.0, max);
+                self.clamp_scroll();
                 self.ensure_thumbs(true)
             }
             Message::Refresh => {
@@ -1535,6 +1606,132 @@ impl App {
                 "quit" => iced::exit(),
                 _ => Task::none(),
             },
+            Message::SwitchTab(tab) => {
+                if self.tab == tab {
+                    return Task::none();
+                }
+                self.tab = tab;
+                let keep = self.selected.and_then(|i| self.entries.get(i)).map(|e| e.date.clone());
+                self.refilter(keep, true)
+            }
+            Message::ToggleFavourite(date) => {
+                if !self.favourites.remove(&date) {
+                    self.favourites.insert(date.clone());
+                }
+                if let Err(e) = data::save_favourites(&self.favourites) {
+                    self.status = Status::Err(format!("Could not save favourites: {e}"));
+                }
+                if self.tab == Tab::Favourites {
+                    let removed_selected = self.selected.and_then(|i| self.entries.get(i)).is_some_and(|e| e.date == date);
+                    let keep = self
+                        .selected
+                        .and_then(|i| {
+                            let e = self.entries.get(i)?;
+                            if e.date == date {
+                                self.entries.get(i + 1).or_else(|| i.checked_sub(1).and_then(|j| self.entries.get(j)))
+                            } else {
+                                Some(e)
+                            }
+                        })
+                        .map(|e| e.date.clone());
+                    if removed_selected {
+                        self.status = Status::Idle;
+                    }
+                    self.refilter(keep, false)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::ExportFavourites => {
+                if self.exporting || self.export_dialog_open || self.moving.is_some() || self.fav_count() == 0 {
+                    return Task::none();
+                }
+                self.export_dialog_open = true;
+                self.export_status = None;
+                self.clamp_scroll();
+                let start = self.pictures_dir.clone();
+                Task::perform(
+                    async move {
+                        rfd::FileDialog::new()
+                            .set_title("Export favourites as ZIP")
+                            .set_file_name("better-bing-wallpapers-favourites.zip")
+                            .add_filter("ZIP archive", &["zip"])
+                            .set_directory(&start)
+                            .save_file()
+                    },
+                    Message::ExportPathChosen,
+                )
+            }
+            Message::ExportPathChosen(None) => {
+                self.export_dialog_open = false;
+                self.maybe_install()
+            }
+            Message::ExportPathChosen(Some(mut dest)) => {
+                self.export_dialog_open = false;
+                if dest.extension().is_none() {
+                    dest.set_extension("zip");
+                }
+                let files: Vec<PathBuf> = self
+                    .all
+                    .iter()
+                    .filter(|e| self.is_favourite(e))
+                    .map(|e| e.path.clone())
+                    .collect();
+                if files.is_empty() {
+                    self.export_status = Some((false, "No favourite pictures to export.".into()));
+                    return self.maybe_install();
+                }
+                self.exporting = true;
+                Task::perform(
+                    async move { data::export_favourites_zip(&files, &dest) },
+                    Message::ExportDone,
+                )
+            }
+            Message::ExportDone(result) => {
+                self.exporting = false;
+                self.export_seq += 1;
+                let seq = self.export_seq;
+                match result {
+                    Ok(report) => {
+                        let plural = if report.exported == 1 { "" } else { "s" };
+                        let msg = if report.missing == 0 {
+                            format!("Exported {} favourite{plural} to {}", report.exported, report.dest.display())
+                        } else {
+                            format!(
+                                "Exported {} favourite{plural} ({} missing) to {}",
+                                report.exported,
+                                report.missing,
+                                report.dest.display()
+                            )
+                        };
+                        self.export_status = Some((true, msg));
+                        let clear = Task::perform(
+                            async {
+                                std::thread::sleep(std::time::Duration::from_secs(10));
+                            },
+                            move |_| Message::ClearExportStatus(seq),
+                        );
+                        Task::batch([clear, self.maybe_install()])
+                    }
+                    Err(e) => {
+                        self.export_status = Some((false, format!("Export failed: {e}")));
+                        self.maybe_install()
+                    }
+                }
+            }
+            Message::ClearExportStatus(seq) => {
+                if seq == self.export_seq {
+                    self.export_status = None;
+                    self.clamp_scroll();
+                }
+                Task::none()
+            }
+            Message::DismissExportStatus => {
+                self.export_seq += 1;
+                self.export_status = None;
+                self.clamp_scroll();
+                Task::none()
+            }
         }
     }
 
@@ -1548,9 +1745,13 @@ impl App {
         row![self.sidebar(), detail].into()
     }
 
+    fn bottom_bar_height(&self) -> f32 {
+        if self.export_status.is_some() { EXPORT_BAR_H } else { 0.0 }
+    }
+
     /// Height of the scrolling grid viewport (everything below the header and hero card).
     fn viewport_height(&self) -> f32 {
-        (self.win_h - SIDEBAR_TOP).max(120.0)
+        (self.win_h - SIDEBAR_TOP - self.bottom_bar_height()).max(120.0)
     }
 
     fn content_height(&self) -> f32 {
@@ -1570,6 +1771,7 @@ impl App {
     }
 
     fn sidebar(&self) -> Element<'_, Message> {
+        let fav_count = self.fav_count();
         // While pictures are downloading the subtitle becomes a progress line, with a thin bar below.
         let downloading = self.progress.as_ref().filter(|p| p.total > 0);
         let ready_version = match &self.update {
@@ -1616,6 +1818,10 @@ impl App {
             None if self.notice.is_some() => self.notice.clone().unwrap_or_default(),
             None if self.folder_problem.is_some() => "Can't save to the picture folder.".to_string(),
             None if self.sync_failed => "Can't reach Bing. Will retry shortly.".to_string(),
+            None if self.tab == Tab::Favourites && self.entries.len() == fav_count => {
+                format!("{fav_count} favourite{}", if fav_count == 1 { "" } else { "s" })
+            }
+            None if self.tab == Tab::Favourites => format!("{} of {fav_count} favourites", self.entries.len()),
             None if self.entries.len() == self.all.len() => format!("{} images", self.all.len()),
             None => format!("{} of {} images", self.entries.len(), self.all.len()),
         };
@@ -1655,7 +1861,13 @@ impl App {
         .spacing(8);
 
         let body: Element<'_, Message> = if self.entries.is_empty() {
-            let msg = if self.all.is_empty() && self.syncing {
+            let msg = if self.tab == Tab::Favourites {
+                if fav_count == 0 {
+                    "No favourites yet.\nClick the heart icon on any picture to save it here.".to_string()
+                } else {
+                    "No favourites match these filters".to_string()
+                }
+            } else if self.all.is_empty() && self.syncing {
                 "Downloading Bing's recent pictures...".to_string()
             } else if self.all.is_empty() && self.folder_problem.is_some() {
                 format!(
@@ -1676,6 +1888,29 @@ impl App {
         } else {
             self.grid()
         };
+
+        let tab_btn = |label: String, active: bool, target: Tab| {
+            button(text(label).size(13).color(if active { Color::WHITE } else { Color::from_rgb8(0xe8, 0xea, 0xee) }))
+                .padding([5, 12])
+                .style(if active { button::primary } else { button::secondary })
+                .on_press(Message::SwitchTab(target))
+        };
+        let mut tabs = row![
+            tab_btn(format!("All ({})", self.all.len()), self.tab == Tab::All, Tab::All),
+            tab_btn(format!("Favourites ({fav_count})"), self.tab == Tab::Favourites, Tab::Favourites),
+            space().width(Length::Fill),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        if self.tab == Tab::Favourites {
+            let can_export = fav_count > 0 && !self.exporting && !self.export_dialog_open && self.moving.is_none();
+            tabs = tabs.push(
+                button(text(if self.exporting { "Exporting..." } else { "Export ZIP" }).size(13))
+                    .padding([5, 12])
+                    .style(button::secondary)
+                    .on_press_maybe(can_export.then_some(Message::ExportFavourites)),
+            );
+        }
 
         // Search, then year / month / day. The three drop-downs are independent and cascading.
         let year_label = self.year.clone().unwrap_or_else(|| ALL_YEARS.to_string());
@@ -1733,6 +1968,7 @@ impl App {
         // overflow. (Rows can only overflow upwards; downwards is the window edge.)
         let top = container(column![
             container(header).height(Length::Fixed(HEADER_H)).padding([0, 18]).align_y(Alignment::Center),
+            container(tabs).height(Length::Fixed(TAB_H)).padding([0, 18]).align_y(Alignment::Center),
             container(filters).height(Length::Fixed(FILTER_H)).padding([0, 18]).align_y(Alignment::Center),
             self.hero(),
         ])
@@ -1741,7 +1977,51 @@ impl App {
         .style(panel);
         let below = column![space().height(Length::Fixed(SIDEBAR_TOP)), body];
 
-        container(stack![below, top])
+        let mut layers: Vec<Element<'_, Message>> = vec![below.into(), top.into()];
+        if let Some((ok, msg)) = &self.export_status {
+            let color = if *ok {
+                Color::from_rgb8(0x34, 0xd3, 0x99)
+            } else {
+                Color::from_rgb8(0xf8, 0x71, 0x71)
+            };
+            let bar = container(
+                row![
+                    text(msg.clone())
+                        .size(12)
+                        .color(color)
+                        .wrapping(text::Wrapping::WordOrGlyph)
+                        .width(Length::Fill),
+                    button(text("×").size(13).color(muted()))
+                        .padding([2, 6])
+                        .style(|_: &Theme, _| button::Style::default())
+                        .on_press(Message::DismissExportStatus),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .height(Length::Fixed(EXPORT_BAR_H))
+            .padding([7, 18])
+            .align_y(Alignment::Center)
+            .style(|theme: &Theme| container::Style {
+                background: Some(Background::Color(theme.extended_palette().background.weakest.color)),
+                border: Border {
+                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.08),
+                    width: 1.0,
+                    radius: 0.0.into(),
+                },
+                ..Default::default()
+            });
+            layers.push(
+                container(bar)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_y(Alignment::End)
+                    .into(),
+            );
+        }
+
+        container(stack(layers))
             .width(Length::Fixed(SIDEBAR_WIDTH))
             .height(Length::Fill)
             .style(panel)
@@ -1908,7 +2188,7 @@ impl App {
             muted()
         });
 
-        button(column![picture, label].spacing(5).align_x(Alignment::Center))
+        let cell_btn = button(column![picture, label].spacing(5).align_x(Alignment::Center))
             .width(Length::Fixed(CELL_W))
             .height(Length::Fixed(CELL_H))
             .padding(6)
@@ -1939,8 +2219,16 @@ impl App {
                     },
                     ..Default::default()
                 }
-            })
-            .into()
+            });
+
+        let heart = container(self.heart_button(entry.date.clone(), self.is_favourite(entry), 18.0))
+            .width(Length::Fixed(CELL_W))
+            .height(Length::Fixed(CELL_H))
+            .padding(iced::Padding { top: 8.0, right: 8.0, bottom: 0.0, left: 0.0 })
+            .align_x(Alignment::End)
+            .align_y(Alignment::Start);
+
+        stack![cell_btn, heart].into()
     }
 
     /// The Settings page, shown in the right-hand pane.
@@ -1950,7 +2238,7 @@ impl App {
         let secondary = |label: &'static str, msg: Option<Message>| {
             button(text(label).size(13)).padding([6, 12]).style(button::secondary).on_press_maybe(msg)
         };
-        let busy = self.moving.is_some() || self.syncing;
+        let busy = self.moving.is_some() || self.syncing || self.exporting || self.export_dialog_open;
 
         let pictures = column![
             heading("PICTURE FOLDER"),
@@ -1964,6 +2252,9 @@ impl App {
                 Some((_, 0)) => "Finishing an interrupted move...".to_string(),
                 Some((done, total)) => format!("Moving pictures: {done} of {total}"),
                 None if self.syncing => "Wait for the download to finish before changing the folder.".to_string(),
+                None if self.exporting || self.export_dialog_open => {
+                    "Wait for the favourites export to finish before changing the folder.".to_string()
+                }
                 None => format!(
                     "{} pictures. When you change the folder you can move them there or leave them where they are.",
                     self.all.len()
@@ -2084,14 +2375,27 @@ impl App {
             Some((pk, h)) if *pk == key => Some(h.clone()),
             _ => self.thumbs.get(&key).cloned(),
         };
+        let avail_w = (self.win_w - SIDEBAR_WIDTH - 48.0).max(200.0);
+        let avail_h = (self.win_h - 310.0).max(160.0);
+        let preview_w = avail_w.min(avail_h * 16.0 / 9.0);
+        let preview_h = preview_w * 9.0 / 16.0;
+        let heart_overlay = container(self.heart_button(entry.date.clone(), self.is_favourite(entry), 28.0))
+            .width(Length::Fixed(preview_w))
+            .height(Length::Fixed(preview_h))
+            .padding(14)
+            .align_x(Alignment::End)
+            .align_y(Alignment::Start);
         let preview: Element<'_, Message> = match handle {
-            Some(h) => container(
+            Some(h) => container(stack![
                 image(h)
                     .content_fit(ContentFit::Contain)
                     .border_radius(14)
-                    .width(Length::Fill)
-                    .height(Length::Fill),
-            )
+                    .width(Length::Fixed(preview_w))
+                    .height(Length::Fixed(preview_h)),
+                heart_overlay,
+            ])
+            .width(Length::Fill)
+            .height(Length::Fill)
             .center(Length::Fill)
             .into(),
             None if self.preview_failed.as_deref() == Some(key.as_str()) || self.failed_thumbs.contains(&key) => {

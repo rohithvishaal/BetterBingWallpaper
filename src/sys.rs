@@ -120,6 +120,57 @@ pub fn icon_rgba(n: u32) -> Vec<u8> {
     px
 }
 
+/// Procedurally drawn heart icon (`n x n` RGBA) with no heavy background disc — just a crisp
+/// heart (`filled = true` coral-red, `filled = false` white outline) and a soft 1–2 px edge
+/// shadow for legibility over bright wallpapers.
+pub fn heart_rgba(n: u32, filled: bool) -> Vec<u8> {
+    let mut px = vec![0u8; (n * n * 4) as usize];
+    let nf = n as f32;
+    let scale = 1.55_f32;
+    let stroke_half = (nf * 0.048).max(1.3);
+    let shadow_w = (nf * 0.075).max(2.0);
+    let shadow_rgb = [0.04_f32, 0.05, 0.07];
+    let heart_rgb = if filled { [0.957_f32, 0.247, 0.369] } else { [0.98_f32, 0.98, 0.99] };
+
+    for y in 0..n {
+        for x in 0..n {
+            let (fx, fy) = ((x as f32 + 0.5) / nf, (y as f32 + 0.5) / nf);
+
+            // Exact 2D heart SDF (origin at bottom tip, +y up).
+            let hx = ((fx - 0.5) * scale).abs();
+            let hy = (0.5 - fy) * scale + 0.53;
+            let d = if hx + hy > 1.0 {
+                (hx - 0.25).hypot(hy - 0.75) - std::f32::consts::SQRT_2 * 0.25
+            } else {
+                let d1 = hx * hx + (hy - 1.0) * (hy - 1.0);
+                let m = 0.5 * (hx + hy).max(0.0);
+                let d2 = (hx - m) * (hx - m) + (hy - m) * (hy - m);
+                d1.min(d2).sqrt() * if hx < hy { -1.0 } else { 1.0 }
+            };
+            let d_px = d * (nf / scale);
+            let (heart_alpha, edge_dist) = if filled {
+                ((0.5 - d_px).clamp(0.0, 1.0), d_px.max(0.0))
+            } else {
+                ((0.5 + stroke_half - d_px.abs()).clamp(0.0, 1.0), (d_px.abs() - stroke_half).max(0.0))
+            };
+            let shadow_alpha = (1.0 - (edge_dist / shadow_w)).clamp(0.0, 1.0).powi(2) * 0.36;
+
+            let out_a = heart_alpha + shadow_alpha * (1.0 - heart_alpha);
+            if out_a <= 0.0 {
+                continue;
+            }
+            let inv = 1.0 / out_a;
+            let i = ((y * n + x) * 4) as usize;
+            for c in 0..3 {
+                let v = (heart_rgb[c] * heart_alpha + shadow_rgb[c] * shadow_alpha * (1.0 - heart_alpha)) * inv;
+                px[i + c] = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+            px[i + 3] = (out_a.clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+    }
+    px
+}
+
 /// The wallpaper path Windows has on record (HKCU\Control Panel\Desktop\WallPaper), read
 /// in-process instead of spawning `reg.exe`.
 pub fn current_wallpaper() -> Option<PathBuf> {

@@ -1,17 +1,18 @@
 # Handoff: Better Bing Wallpaper
 
-Notes for the next agent working on this repo. Last updated 2026-12-03, at v1.1.0.
+Notes for the next agent working on this repo. Last updated 2026-12-03, at v1.2.0.
 
 ## Where things stand
 
-- The app is a Windows tray app in Rust (iced 0.14). It downloads Bing's picture of the day, sets it as the wallpaper, and lets you browse past pictures with their location and photographer. The README is the user-facing description; read it first.
-- **v1.1.0 is published** on GitHub (`rohithvishaal/BetterBingWallpaper`, tag `v1.1.0`, commit `6016460`) as the latest release. The asset is `better-bing-wallpaper.exe`, SHA-256 `7a69f0f1...5831`. v1.0.0 (commit `5c09321`) has no updater.
+- The app is a Windows tray app in Rust (iced 0.14). It downloads Bing's picture of the day, sets it as the wallpaper, lets you browse past pictures with their location and photographer, and lets you favourite pictures and export them as a ZIP archive. The README is the user-facing description; read it first.
+- **v1.2.0 is published** on GitHub (`rohithvishaal/BetterBingWallpaper`, tag `v1.2.0`) as the latest release. The asset is `better-bing-wallpaper.exe`. v1.1.0 (commit `6016460`) was the first version with the self-updater; v1.0.0 (commit `5c09321`) has no updater.
 - **The user's installed copy** is the published exe at `%LOCALAPPDATA%\Programs\BetterBingWallpaper\better-bing-wallpaper.exe`. The startup entry (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value `BingWallpapers`) runs it with `--background`. It self-updates from GitHub releases.
 - **The user's data:**
   - pictures in `%USERPROFILE%\Pictures\wallpapers` as `bing_YYYY-MM-DD.jpg` plus a `.json` sidecar each;
   - settings in `%LOCALAPPDATA%\bing-wall\settings.txt`;
+  - favourites in `%LOCALAPPDATA%\bing-wall\favourites.txt` (`YYYY-MM-DD` dates, one per line);
   - the thumbnail cache in `%LOCALAPPDATA%\bing-wall\cache`.
-- **Nothing is in progress.** The working tree was clean after the release, except this file.
+- **Nothing is in progress.** The working tree is clean after the `v1.2.0` release.
 
 ## Working rules the user set
 
@@ -33,22 +34,23 @@ Notes for the next agent working on this repo. Last updated 2026-12-03, at v1.1.
 
 A longer walk-through with diagrams, written for a junior Rust engineer, is the public [codebase guide](https://claude.ai/artifact/9fMvcxNedHFzYuj4t4ysXB) (line numbers as of v1.1.0).
 
-`src/main.rs` (~2,300 lines) holds the iced app: state, messages, update and view.
+`src/main.rs` (~2,600 lines) holds the iced app: state, messages, update and view.
 - **Startup:**
   - `main()`: the single-instance check, `--background` and `--restarted` flags, and the renderer choice (`gpu` setting).
-  - `App::new()`: resumes an interrupted move (`move_from`), runs `update::clean_up()` synchronously, then starts the scan, cache prune and update check.
+  - `App::new()`: loads `favourites` (`data::load_favourites()`) and cached heart icon handles (`sys::heart_rgba`), resumes an interrupted move (`move_from`), runs `update::clean_up()` synchronously, then starts the scan, cache prune and update check.
 - **Update loop:**
   - `update()` wraps `update_inner()` and repaints the right pane: it bumps `detail_epoch` once if the message changes the pane or the status changed. See "Rendering quirks".
-  - `busy()` covers `syncing`, `moving`, `applying > 0` (a counter), `choosing_folder` and `cache_dialog_open`. `maybe_install()` installs only when auto-update is on, the window is hidden, the state is `UpdateState::Ready` and nothing is busy. Every path that ends a busy period calls `maybe_install()`.
+  - `busy()` covers `syncing`, `moving`, `applying > 0` (a counter), `choosing_folder`, `cache_dialog_open`, `export_dialog_open` and `exporting`. `maybe_install()` installs only when auto-update is on, the window is hidden, the state is `UpdateState::Ready` and nothing is busy. Every path that ends a busy period calls `maybe_install()`.
   - `UpdateState`: `Idle` -> `Checking` -> `Downloading` -> `Ready(version, path)`. Every path out returns to `Idle`. Turning auto-update off discards `Ready` (deletes `.new`). Results that arrive while it is off are thrown away.
   - Missed-wallpaper catch-up: `apply_missed()` on the first scan after startup; `note_applied()` after every successful `WallpaperSet`. `last_applied` always stores the newest date on disk, never an older manually picked one. A missing key means first run on this version, so nothing is applied; an empty folder stores `0000-00-00`.
+  - Favourites & export: `ToggleFavourite(date)` persists via `data::save_favourites()` and, on `Tab::Favourites`, keeps the nearest surviving neighbour selected. `SwitchTab` filters via `rebuild_options()` / `refilter()`. `ExportFavourites` opens `rfd::FileDialog::save_file()` off the UI thread, runs `data::export_favourites_zip()`, and displays `export_status` at the bottom of the left sidebar (`EXPORT_BAR_H`, subtracted from `viewport_height()` and clamped via `clamp_scroll()`, auto-cleared after 10 s or via `DismissExportStatus`). `ChoosePicturesDir` is blocked while exporting.
 - **Folder changes:**
   - `PicturesDirChosen` -> probe + count + rfd Yes/No/Cancel (in a task) -> `MoveAnswer` -> `move_stream` worker -> `MoveDone(old, new, old_there, result)`. `old_there` is checked in the worker, never on the UI thread.
   - Cache folder: `CacheDirChosen` -> probe in a task -> `CacheDirChecked`.
-- **Views:** `sidebar()` (header, progress bar, filters, `hero()` orange current-wallpaper card, `grid()`), `detail()` (right pane; preview images built with `Handle::from_bytes`), `settings_view()`.
+- **Views:** `sidebar()` (header, `All`/`Favourites` tab bar + `Export ZIP`, progress bar, filters, `hero()` orange current-wallpaper card, `grid()`, and optional `export_status` bottom bar), `detail()` (right pane with 16:9-sized preview + heart overlay; preview images built with `Handle::from_bytes`), `settings_view()`.
 - **Background streams:** `sync_stream()`, `move_stream()`, `ticker()` (10-minute tick: sync if 2 h old or the last attempt failed; update check once a day), `tray_worker()`.
 
-`src/data.rs` covers files, Bing, the cache and settings.
+`src/data.rs` (~1,050 lines) covers files, Bing, the cache, settings, favourites and ZIP export.
 - **Pictures:** `scan()` reads pictures and sidecars. `parse_copyright()` splits Bing's copyright into place and photographer.
 - **Sync:** `sync()` queries Bing's `HPImageArchive` with `idx=0` and `idx=7` (n=8), which covers 15 days, the most Bing serves.
   - A cheap completeness check comes first. Then it probes the folder (`check_picture_dir`) before downloading anything.
@@ -58,7 +60,8 @@ A longer walk-through with diagrams, written for a junior Rust engineer, is the 
 - **Thumbnails:** a priority queue with 2 worker threads (`set_view`, `score`, `request_thumb` -> `ThumbOutcome::{Ready, Dropped, Failed}`). `cached()` writes thumbnails (PNG, rounded corners baked in) and previews (JPEG, 1600x900) through unique `.tmp` names.
 - **Cache safety:** `is_cache_file()` is strict, so clearing or pruning never deletes non-app files. `prune_cache()` keeps the 200 newest previews.
 - **Moves:** `move_pictures()` / `move_file()` rename, or copy to `.part` then rename, then delete the source; a source that can't be deleted counts as "copied". A sidecar follows only if its picture moved. `clean_stale_parts()` removes only the app's own `.part` files older than 10 minutes.
-- **Settings:** `setting_str` / `set_setting_str` read and write `key=value` lines under one `SETTINGS_LOCK`. Writes go to a temp file, `sync_all`, then a rename, falling back to a plain write. Keys: `gpu`, `autoupdate`, `pictures_dir`, `cache_dir`, `move_from`, `last_applied`.
+- **Settings & Favourites:** `setting_str` / `set_setting_str` read and write `key=value` lines under `SETTINGS_LOCK`; `load_favourites` / `save_favourites` store sorted `YYYY-MM-DD` dates under `FAVOURITES_LOCK`. Both use `write_atomic` (`temp_sibling` + `sync_all` + `rename_retry`, falling back to a plain write). Keys: `gpu`, `autoupdate`, `pictures_dir`, `cache_dir`, `move_from`, `last_applied`.
+- **ZIP export:** `export_favourites_zip()` (`zip` crate with `default-features = false`, `Stored` compression) writes to a `.part` temp file, flushes with `sync_all`, and renames via `rename_retry`.
 
 `src/update.rs` is the self-updater.
 - **`check()`:** asks the GitHub `releases/latest` API, requires the asset named exactly `better-bing-wallpaper.exe`, a `browser_download_url` starting with `https://github.com/`, and a `sha256:` digest.
@@ -69,7 +72,7 @@ A longer walk-through with diagrams, written for a junior Rust engineer, is the 
 `src/sys.rs` holds the Win32 helpers:
 - wallpaper registry and `SystemParametersInfo`;
 - the single-instance mutex, plus a named event so a second launch shows the window; `already_running_after_wait` waits up to 30 s after a restart;
-- autostart (Run value `BingWallpapers`), `restart_self`, `start_new_copy`, `pictures_folder` (`SHGetKnownFolderPath`), and `trim_memory`.
+- autostart (Run value `BingWallpapers`), `restart_self`, `start_new_copy`, `pictures_folder` (`SHGetKnownFolderPath`), `trim_memory`, and `icon_rgba` / `heart_rgba`.
 
 ## Rendering quirks (tiny-skia, the default renderer)
 

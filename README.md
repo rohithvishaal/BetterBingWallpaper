@@ -35,6 +35,7 @@ To have it start when you sign in, open Settings and switch on "Start with Windo
 - Shows a download bar under the title while pictures are coming in. When it finishes, a note such as "Downloaded 15 new pictures" replaces the picture count for a few seconds.
 - Shows the title, location and photographer of the selected picture.
 - Marks the current wallpaper with an orange card at the top and an orange border in the grid.
+- Lets you mark pictures as favourites, browse them in a Favourites tab, and export them into a ZIP file.
 
 The details are text only: the picture files contain no EXIF or GPS data, and Bing does not publish coordinates, so the app cannot show a map position.
 
@@ -48,9 +49,11 @@ The app creates the folder if it does not exist and never deletes pictures from 
 - Type in the search box to match words in the title, place, photographer or date. All words must match.
 - The year, month and day lists work on their own. Choosing day 2 alone shows the 2nd of every month in every year. A month and a day together match across all years. Each list only offers values that still have pictures under the other selections. "Clear" resets everything.
 - Page Up, Page Down, Home and End move through the grid. Turning the mouse wheel quickly speeds it up.
+- Click the heart icon on any thumbnail or on the large preview to add or remove a favourite. Open the Favourites tab to view only your favourited pictures; search and the year, month and day lists work there too.
+- In the Favourites tab, click "Export ZIP" and choose where to save the archive. The ZIP stores the favourited `.jpg` files without re-compressing them, and the result appears at the bottom of the left sidebar.
 - Starting the exe a second time while it is in the tray opens the window.
 
-Clicking the orange card selects the current wallpaper and clears any filters that hide it.
+Clicking the orange card selects the current wallpaper, switches back to the All tab if needed, and clears any filters that hide it.
 
 ## Settings
 
@@ -92,7 +95,7 @@ Measured on one PC, Windows 11, 2560x1440 at 150% scaling:
 - A thumbnail that has not been made before takes about 70 ms, and two are made at a time. After you jump far down the list, the visible screen fills in within about a second.
 - Typing in the search box takes about 2 ms per keystroke at 3,650 pictures.
 
-Thumbnails and larger previews are cached in `%LOCALAPPDATA%\bing-wall\cache` unless you choose another folder. At startup the app keeps the 200 most recent previews and deletes older ones. Settings are stored in `%LOCALAPPDATA%\bing-wall\settings.txt`.
+Thumbnails and larger previews are cached in `%LOCALAPPDATA%\bing-wall\cache` unless you choose another folder. At startup the app keeps the 200 most recent previews and deletes older ones. Settings are stored in `%LOCALAPPDATA%\bing-wall\settings.txt`, and favourites (as `YYYY-MM-DD` dates) in `%LOCALAPPDATA%\bing-wall\favourites.txt`.
 
 ## Build from source
 
@@ -129,6 +132,7 @@ New to the code? The [codebase guide](https://claude.ai/artifact/9fMvcxNedHFzYuj
 - The fallback to CPU rendering on a PC with no usable GPU.
 - Bing regions other than en-US. The app asks for the en-US feed.
 - Moving the exe after turning on "Start with Windows". The startup entry stores the exe's path, so turn the switch off and on again after moving it.
+- Exporting favourites when the collection has more than 4 GB of images or when a picture file is missing at export time (verified only by unit tests on small sample files, not with a full multi-gigabyte archive).
 
 ## Pictures
 
