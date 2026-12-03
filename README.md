@@ -1,5 +1,7 @@
 # Better Bing Wallpaper
 
+Developers: the [codebase guide](docs/CODEBASE_GUIDE.md) explains how the four source files fit together, with diagrams and line numbers for v1.2.0.
+
 A Windows app that downloads Bing's picture of the day, sets it as your desktop wallpaper, and keeps the pictures in a folder you can browse. Each picture shows where it was taken and who photographed it, using the details Bing publishes with it.
 
 It runs in the system tray. Closing the window hides it there, and the app checks Bing for a new picture while it waits.
@@ -83,6 +85,8 @@ From version 1.1.0 the app updates itself from this repository's releases. Versi
 
 The exe needs to sit in a folder you can write to, such as your Downloads folder or `%LOCALAPPDATA%\Programs`. In a protected folder like `C:\Program Files` the update fails with a message and the app carries on. A copy built from source and run from its Cargo `target` folder never replaces itself.
 
+The update from 1.1.0 to 1.2.0 was installed this way from the real GitHub release. Before that, updating was tested against a local stand-in for GitHub's release API: with the window hidden, with it open, on closing it, and with a wrong SHA-256, which was refused.
+
 ## Without internet
 
 The pictures you already have keep working. When Bing cannot be reached, the line under the title reads "Can't reach Bing. Will retry shortly.", and on a first start with no pictures the grid says to check your connection. The app tries again within 10 minutes. A download that breaks halfway is deleted and fetched again on the next attempt. Opening a picture, searching and setting a wallpaper do not need a connection.
@@ -121,7 +125,7 @@ The exe is written to `target\release\better-bing-wallpaper.exe` and is about 10
 
 The app is built with [iced](https://github.com/iced-rs/iced) 0.14, with `tray-icon` for the tray and `ureq` for downloads.
 
-New to the code? The [codebase guide](https://claude.ai/artifact/9fMvcxNedHFzYuj4t4ysXB) explains how the four source files link together, with diagrams and line numbers for v1.1.0.
+New to the code? Start with the [codebase guide](docs/CODEBASE_GUIDE.md).
 
 ## Not tested
 
@@ -129,7 +133,6 @@ New to the code? The [codebase guide](https://claude.ai/artifact/9fMvcxNedHFzYuj
 - The tray menu entries "Set latest as wallpaper" and "Quit", and clicking the tray icon with the left button.
 - Clicking the orange card at the top while a filter hides the current wallpaper.
 - A download from Bing that breaks halfway. It was tested only against a local server that closed the connection early or sent nothing, and the broken file was deleted each time. Having no internet at all was tested, by pointing the app at an unreachable proxy.
-- An update served by the real GitHub. Updating was tested against a local stand-in for GitHub's release API that served a newer build: with the window hidden, with it open, on closing it, and with a wrong SHA-256, which was refused. The first real update will be from 1.1.0 to whatever comes next.
 - An update when the exe sits in a folder the user cannot write to.
 - A picture folder or thumbnail cache on a network share, including one that disconnects. The app checks these folders in the background so a slow share does not freeze the window, but this was only tried with a share address that does not answer.
 - A disk that fills up while pictures download. The app tests the folder by writing a tiny file, which can still succeed on a full disk, so this case may be reported as "Can't reach Bing".

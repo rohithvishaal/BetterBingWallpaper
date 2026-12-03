@@ -5,7 +5,7 @@ Notes for the next agent working on this repo. Last updated 2026-12-03, at v1.2.
 ## Where things stand
 
 - The app is a Windows tray app in Rust (iced 0.14). It downloads Bing's picture of the day, sets it as the wallpaper, lets you browse past pictures with their location and photographer, and lets you favourite pictures and export them as a ZIP archive. The README is the user-facing description; read it first.
-- **v1.2.0 is published** on GitHub (`rohithvishaal/BetterBingWallpaper`, tag `v1.2.0`) as the latest release. The asset is `better-bing-wallpaper.exe`. v1.1.0 (commit `6016460`) was the first version with the self-updater; v1.0.0 (commit `5c09321`) has no updater.
+- **v1.2.0 is published** on GitHub (`rohithvishaal/BetterBingWallpaper`, tag `v1.2.0`) as the latest release. The asset is `better-bing-wallpaper.exe`. v1.1.0 (commit `6016460`) was the first version with the self-updater; v1.0.0 (commit `5c09321`) has no updater. The user confirmed the installed copy updated itself from 1.1.0 to 1.2.0 through the real GitHub release.
 - **The user's installed copy** is the published exe at `%LOCALAPPDATA%\Programs\BetterBingWallpaper\better-bing-wallpaper.exe`. The startup entry (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value `BingWallpapers`) runs it with `--background`. It self-updates from GitHub releases.
 - **The user's data:**
   - pictures in `%USERPROFILE%\Pictures\wallpapers` as `bing_YYYY-MM-DD.jpg` plus a `.json` sidecar each;
@@ -32,7 +32,7 @@ Notes for the next agent working on this repo. Last updated 2026-12-03, at v1.2.
 
 ## Code map
 
-A longer walk-through with diagrams, written for a junior Rust engineer, is the public [codebase guide](https://claude.ai/artifact/9fMvcxNedHFzYuj4t4ysXB) (line numbers as of v1.1.0).
+A longer walk-through with Mermaid diagrams, written for a junior Rust engineer, is [docs/CODEBASE_GUIDE.md](docs/CODEBASE_GUIDE.md) (line numbers as of v1.2.0). It started as a Claude Doc for v1.1.0, which is no longer updated. When the code changes, update the guide's line numbers in the same commit; search for the function names it cites.
 
 `src/main.rs` (~2,600 lines) holds the iced app: state, messages, update and view.
 - **Startup:**
@@ -103,10 +103,10 @@ There is no permanent test suite. What worked:
 3. Check the DLL imports with `objdump -p <exe> | Select-String "DLL Name"`; they should be Windows DLLs only. Scan the exe bytes, ASCII and UTF-16, for the Windows user name, `BBW_` and `TEMP-`.
 4. Push, then `gh release create vX.Y.Z <exe> --title "Better Bing Wallpaper X.Y.Z" --notes-file ... --latest`. The asset **must** be named `better-bing-wallpaper.exe`, or every installed copy silently stops updating.
 5. Verify through `api.github.com/.../releases/latest`: the tag, the asset name, the `digest`, and that a fresh download's SHA-256 matches.
+6. Confirm the installed copy in `%LOCALAPPDATA%\Programs\BetterBingWallpaper` updates: within a day, or at its next start, or quit it from the tray and start it again. It installs only while hidden and idle.
 
 ## Open items and ideas
 
-- **The first real self-update is untested.** The next release will be the first end-to-end test against real GitHub. After publishing, confirm the installed copy in `%LOCALAPPDATA%\Programs\BetterBingWallpaper` updates: within a day, or at its next start, or quit it from the tray and start it again. It installs only while hidden and idle.
 - **Small display bug:** right after changing the cache folder, Settings can show "0 KB used", because the size is measured before the preview is rewritten into the new folder.
 - **Install freezes briefly:** `install_update` runs on the UI thread, so a held file can freeze the window up to about 2 s after clicking Update. This was kept on purpose; see the update.rs notes above.
 - **Full disk:** a disk that fills up during downloads may still be reported as "Can't reach Bing", because the 5-byte probe write can succeed on a full NTFS volume.
